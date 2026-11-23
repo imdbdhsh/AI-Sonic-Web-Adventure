@@ -1,6 +1,18 @@
 import { soundFX } from '../audio/soundEngine';
 import { CHARACTER_SPECS } from '../data/presets';
-import { DEFAULT_CUSTOM_BOSS, DEFAULT_BOSS_HITBOX } from '../data/bossPresets';
+import {
+  CURVE_AIR_STEEP_ATTACH_MIN_SPEED,
+  CURVE_CEILING_STICK_MIN_SPEED,
+  CURVE_WALL_STICK_MIN_SPEED,
+  PLAYER_COLLISION_RADIUS,
+  queryCurveGroundSurface,
+  resolveCurveSolidsForAirborne,
+  updateLoopPlaneState,
+} from './curveCollision';
+import {
+  interactPlayerWithGimmicks,
+  updateGimmicksWorld,
+} from './gimmickSystem';
 import {
   ActiveBadnik,
   ActiveBoss,
@@ -13,6 +25,7 @@ import {
   MechBossPhase,
   ParticleFX,
   PlayerEntity,
+  RuntimeGimmickState,
   ScatteredRing,
   TileType,
   TubeTravelState,
@@ -90,6 +103,22 @@ export function createPlayerEntity(
     gameOverTriggered: false,
     loopProgress: 0,
     raySwoopPitch: 0,
+    surfaceNormalX: 0,
+    surfaceNormalY: -1,
+    gravityDir: 1,
+    loopPlane: 0,
+    inWater: false,
+    breathTimer: 1800,
+    maxBreathFrames: 1800,
+    drownWarnStep: 6,
+    coyoteTimer: 0,
+    jumpBufferTimer: 0,
+    lastStepSoundDist: 0,
+    grabbedGimmickId: null,
+    gimmickCooldown: 0,
+    wasOnGround: false,
+    preGroundVy: 0,
+    onCurveSurface: false,
   };
 }
 
@@ -146,12 +175,8 @@ export function spawnBossesFromGrid(level: LevelData): ActiveBoss[] {
       (t) => t === TileType.BOSS_SILVER_SONIC || t === TileType.BOSS_DEATH_EGG_ROBOT
     )
   );
-  const hasCustomBoss =
-    level.grid.some((row) => row.some((t) => t === TileType.BOSS_CUSTOM)) ||
-    (Boolean(level.customBosses) && level.customBosses!.length > 0);
-
-  // Bosses appear in Act 2 in each standard zone, in Death Egg Zone, and anytime a custom boss is designed/placed!
-  if (level.act !== 2 && level.id !== 'death-egg-zone' && !hasDeathEggBoss && !hasCustomBoss) return [];
+  // Bosses appear in Act 2 in each standard zone and in Death Egg Zone
+  if (level.act !== 2 && level.id !== 'death-egg-zone' && !hasDeathEggBoss) return [];
 
   const list: ActiveBoss[] = [];
   for (let y = 0; y < level.height; y++) {
@@ -165,21 +190,13 @@ export function spawnBossesFromGrid(level: LevelData): ActiveBoss[] {
         tile === TileType.BOSS_CHEMICAL ||
         tile === TileType.BOSS_MYSTIC ||
         tile === TileType.BOSS_SILVER_SONIC ||
-        tile === TileType.BOSS_DEATH_EGG_ROBOT ||
-        tile === TileType.BOSS_CUSTOM
+        tile === TileType.BOSS_DEATH_EGG_ROBOT
       ) {
         const px = x * TILE_SIZE + 16;
         const py = y * TILE_SIZE + 16;
-        const isCustomTile = tile === TileType.BOSS_CUSTOM;
-        const customConfig = isCustomTile
-          ? level.customBosses && level.customBosses.length > 0
-            ? level.customBosses[0]
-            : DEFAULT_CUSTOM_BOSS
-          : undefined;
 
-        const bossType: ActiveBoss['bossType'] = isCustomTile
-          ? 'custom'
-          : tile === TileType.BOSS_MARBLE
+        const bossType: ActiveBoss['bossType'] =
+          tile === TileType.BOSS_MARBLE
           ? 'marble'
           : tile === TileType.BOSS_STARLIGHT
           ? 'starlight'
@@ -197,17 +214,11 @@ export function spawnBossesFromGrid(level: LevelData): ActiveBoss[] {
         const isFinalBoss = bossType === 'deathegg';
         const isSilverSonic = bossType === 'silversonic';
         const isMechDuo = bossType === 'chemical' || bossType === 'mystic';
-        const maxHp = customConfig
-          ? customConfig.hp
-          : isFinalBoss
-          ? 24
-          : isMechDuo
-          ? 10
-          : 8;
+        const maxHp = isFinalBoss ? 24 : isMechDuo ? 10 : 8;
 
-        // Locate the arena floor: first solid tile at or below the boss column
-        let mechFloorY = (level.height - 2) * TILE_SIZE;
-        for (let fy = y; fy < level.height; fy++) {
+        // Locate the arena floor: first solid tile straight below the boss post
+        let mechFloorY = py + 3 * TILE_SIZE;
+        for (let fy = y + 1; fy < level.height; fy++) {
           if (isSolidTile(level.grid[fy][x] as TileType)) {
             mechFloorY = fy * TILE_SIZE;
             break;
@@ -222,38 +233,17 @@ export function spawnBossesFromGrid(level: LevelData): ActiveBoss[] {
           }
         }
 
-        // Prevent custom bosses from being inside the ground!
-        let bossY = py;
-        if (isCustomTile && customConfig) {
-          const bScale = customConfig.scale || 1.0;
-          if (customConfig.movementAI === 'deathegg_mech') {
-            bossY = mechFloorY - Math.round(bScale * 44);
-          } else if (customConfig.movementAI === 'silversonic_dash') {
-            bossY = mechFloorY - Math.round(bScale * 26);
-          } else {
-            const maxAirY = mechFloorY - Math.round(Math.max(68, bScale * 76));
-            bossY = Math.min(py, maxAirY);
-          }
-        }
-
-        const arenaRadius = customConfig
-          ? customConfig.arenaRadius || 340
-          : isSilverSonic
-          ? 544
-          : isFinalBoss
-          ? 640
-          : 280;
+        const arenaRadius = isSilverSonic ? 544 : isFinalBoss ? 640 : 280;
 
         const mechStartPhase: MechBossPhase =
           bossType === 'chemical' ? 'mech_advance' : 'drill_rev';
         list.push({
           id: `boss_${x}_${y}`,
           bossType,
-          customConfig: customConfig ? { ...customConfig } : undefined,
           x: px,
-          y: bossY,
+          y: py,
           startX: px,
-          startY: bossY,
+          startY: py,
           arenaLeft: Math.max(32, px - arenaRadius),
           arenaRight: Math.min(level.width * TILE_SIZE - 32, px + arenaRadius),
           engaged: false,
@@ -270,7 +260,7 @@ export function spawnBossesFromGrid(level: LevelData): ActiveBoss[] {
           phaseTimer: 0,
           targetReticleActive: false,
           targetReticleX: px,
-          targetReticleY: bossY + 16,
+          targetReticleY: py + 16,
           targetReticleLocked: false,
           armsLaunched: 0,
           mechPhase: isMechDuo ? mechStartPhase : undefined,
@@ -289,68 +279,6 @@ export function spawnBossesFromGrid(level: LevelData): ActiveBoss[] {
         });
       }
     }
-  }
-
-  // If level has customBosses defined but no boss tile was placed in grid, auto-spawn at right side of level
-  if (list.length === 0 && level.customBosses && level.customBosses.length > 0) {
-    const cfg = level.customBosses[0];
-    const spawnX = Math.max(12, level.width - 14) * TILE_SIZE + 16;
-    const colX = Math.floor(spawnX / TILE_SIZE);
-    let floorY = (level.height - 2) * TILE_SIZE;
-    for (let fy = 2; fy < level.height; fy++) {
-      if (isSolidTile(level.grid[fy][colX] as TileType)) {
-        floorY = fy * TILE_SIZE;
-        break;
-      }
-    }
-    const bScale = cfg.scale || 1.0;
-    let spawnY: number;
-    if (cfg.movementAI === 'deathegg_mech') {
-      spawnY = floorY - Math.round(bScale * 44);
-    } else if (cfg.movementAI === 'silversonic_dash') {
-      spawnY = floorY - Math.round(bScale * 26);
-    } else {
-      spawnY = floorY - Math.round(Math.max(68, bScale * 76));
-    }
-    const aRad = cfg.arenaRadius || 340;
-    list.push({
-      id: `boss_custom_${cfg.id}`,
-      bossType: 'custom',
-      customConfig: { ...cfg },
-      x: spawnX,
-      y: spawnY,
-      startX: spawnX,
-      startY: spawnY,
-      arenaLeft: Math.max(32, spawnX - aRad),
-      arenaRight: Math.min(level.width * TILE_SIZE - 32, spawnX + aRad),
-      engaged: false,
-      vx: -2.2,
-      vy: 0,
-      facing: -1,
-      hp: cfg.hp,
-      maxHp: cfg.hp,
-      invulnTimer: 0,
-      ballSwingAngle: 0,
-      attackTimer: 0,
-      alive: true,
-      phaseTimer: 0,
-      targetReticleActive: false,
-      targetReticleX: spawnX,
-      targetReticleY: spawnY + 16,
-      targetReticleLocked: false,
-      armsLaunched: 0,
-      mechFloorY: floorY,
-      mechCeilingY: 0,
-      mechVulnerable: false,
-      overheatFrames: 0,
-      floodLevel: 0,
-      vortexActive: false,
-      vortexStrength: 0,
-      stunFrames: 0,
-      drillSpinning: false,
-      ceilingBurrow: false,
-      slamLanded: false,
-    });
   }
 
   return list;
@@ -650,6 +578,7 @@ export interface StepContext {
   elapsedMs: number;
   // Non-projectile mecha boss hazards + Mystic Caverns falling stalactites
   hazards: ActiveHazard[];
+  gimmicks?: RuntimeGimmickState[];
 }
 
 let nextParticleId = 1;
@@ -800,10 +729,12 @@ function hurtPlayer(
     player.vx = -3.2 * player.facing;
     player.gsp = 0;
     player.onGround = false;
+    player.onCurveSurface = false;
     player.inLoop = false;
+    player.grabbedGimmickId = null;
     player.loopCooldown = 30;
     player.state = 'hurt';
-    soundFX.playSpring(false);
+    soundFX.playDamage();
     return;
   }
 
@@ -860,7 +791,13 @@ function hurtPlayer(
     player.vy = 0;
     player.gsp = 0;
     player.onGround = false;
+    player.onCurveSurface = false;
     player.inLoop = false;
+    player.gravityDir = 1;
+    player.inWater = false;
+    player.breathTimer = player.maxBreathFrames || 1800;
+    player.grabbedGimmickId = null;
+    player.loopPlane = 0;
     player.loopCooldown = 30;
     player.hurtTimer = 90;
     player.state = 'idle';
@@ -899,7 +836,13 @@ function killPlayerInVoid(player: PlayerEntity, ctx: StepContext) {
   player.gsp = 0;
   player.groundAngle = 0;
   player.onGround = false;
+  player.onCurveSurface = false;
   player.inLoop = false;
+  player.gravityDir = 1;
+  player.inWater = false;
+  player.breathTimer = player.maxBreathFrames || 1800;
+  player.grabbedGimmickId = null;
+  player.loopPlane = 0;
   player.loopCooldown = 30;
   player.hurtTimer = 90;
   player.state = 'idle';
@@ -1500,139 +1443,46 @@ export function updatePlayerPhysics(
     return;
   }
 
-  // 1. Inside Redone 360° Loop-de-Loop (Tangential Gravity, Helical Track & Slingshot Exit Boost!)
-  if (player.inLoop) {
-    if (input.jumpJustPressed) {
-      player.inLoop = false;
-      player.loopCooldown = 36;
-      player.onGround = false;
-      player.groundAngle = 0;
-      player.vy = -spec.jumpForce * 0.85;
-      player.state = 'jump';
-      soundFX.playJump();
-    } else {
-      const sinTheta = Math.sin(player.loopAngle); // >0 ascending, <0 descending
-      const holdingForward =
-        (player.loopDir === 1 && input.right) ||
-        (player.loopDir === -1 && input.left);
-      const holdingBack =
-        (player.loopDir === 1 && input.left) ||
-        (player.loopDir === -1 && input.right);
+  // Track pre-step ground/air state for coyote time, jump buffer & landing SFX
+  const startOnGround = player.onGround;
+  const startVy = player.vy;
+  player.wasOnGround = startOnGround;
+  player.preGroundVy = startVy;
 
-      if (holdingBack) {
-        player.gsp -= player.loopDir * 0.34;
-      } else {
-        // Drive up the ascending wall and accelerate rapidly down the second half of the loop!
-        const pedalBoost = holdingForward ? 0.24 : 0.14;
-        const gravPull = sinTheta > 0 ? -sinTheta * 0.14 : -sinTheta * 0.34;
-        player.gsp += player.loopDir * (pedalBoost + gravPull);
-        if (Math.abs(player.gsp) < 6.4) {
-          player.gsp = 6.4 * player.loopDir;
-        }
-        if (!player.isHyper && Math.abs(player.gsp) > 12.8) {
-          player.gsp = 12.8 * player.loopDir;
-        }
-      }
+  if (startOnGround) {
+    player.coyoteTimer = 6;
+  } else if ((player.coyoteTimer ?? 0) > 0) {
+    player.coyoteTimer = (player.coyoteTimer ?? 0) - 1;
+  }
 
-      if (Math.abs(player.gsp) < 3.0) {
-        // Stalled inside loop -> fall naturally back into the loop bowl!
-        player.inLoop = false;
-        player.loopCooldown = 32;
-        player.onGround = false;
-        player.groundAngle = 0;
-        player.state = 'roll';
-      } else {
-        const angularStep = Math.max(0.065, Math.abs(player.gsp) / player.loopRadius);
-        player.loopAngle += angularStep;
-        player.loopProgress = Math.min(1, player.loopAngle / (Math.PI * 2));
-        const signedAngle = -player.loopAngle * player.loopDir;
-        player.groundAngle = signedAngle;
+  if (input.jumpJustPressed) {
+    player.jumpBufferTimer = 6;
+  } else if ((player.jumpBufferTimer ?? 0) > 0) {
+    player.jumpBufferTimer = (player.jumpBufferTimer ?? 0) - 1;
+  }
 
-        // Helical front-to-back lane shift across the 360° loop
-        const helicalShiftX =
-          Math.cos(player.loopProgress * Math.PI) * -10 * player.loopDir;
-        player.x =
-          player.loopCenterX +
-          Math.sin(-signedAngle) * player.loopRadius +
-          helicalShiftX;
-        player.y = player.loopCenterY + Math.cos(-signedAngle) * player.loopRadius;
-        player.vx = Math.cos(signedAngle) * player.gsp;
-        player.vy = Math.sin(signedAngle) * player.gsp;
+  if ((player.curveDetachCooldown ?? 0) > 0) {
+    player.curveDetachCooldown = (player.curveDetachCooldown ?? 0) - 1;
+  }
 
-        if (Math.floor(player.loopAngle * 10) % 3 === 0) {
-          addParticle(
-            ctx.particles,
-            'sparkle',
-            player.x - player.vx * 0.5,
-            player.y - player.vy * 0.5,
-            -player.vx * 0.15,
-            -player.vy * 0.15,
-            player.loopProgress > 0.5 ? '#38BDF8' : '#FACC15',
-            5,
-            14
-          );
-        }
-
-        if (player.loopAngle >= Math.PI * 2) {
-          player.inLoop = false;
-          player.loopCooldown = 36;
-          player.loopProgress = 0;
-          player.groundAngle = 0;
-          player.x = player.loopCenterX + player.loopDir * 44;
-          player.y = player.loopCenterY + player.loopRadius;
-          // Grant slingshot exit speed boost!
-          player.gsp = player.loopDir * Math.max(Math.abs(player.gsp), 9.8);
-          player.vx = player.gsp;
-          player.vy = 0;
-          player.onGround = true;
-          player.state = 'dash';
-          soundFX.playSpinDashRelease();
-        }
-        collectNearbyTiles(player, ctx);
-        checkExtraLifeFromRings(player, ctx);
-        updateCamera(player, input, ctx.level, ctx.bosses);
-        return;
-      }
+  // Interact with 8 Classic Sonic Gimmicks (Water Zones, Cannons, Pulleys, Seesaws, etc.)
+  if (ctx.gimmicks && ctx.gimmicks.length > 0) {
+    const gRes = interactPlayerWithGimmicks(player, input, ctx.gimmicks, ctx.particles);
+    if (gRes.drowned) {
+      hurtPlayer(player, ctx, true);
+      return;
+    }
+    if (gRes.handledFullStep) {
+      collectNearbyTiles(player, ctx);
+      checkExtraLifeFromRings(player, ctx);
+      updateCamera(player, input, ctx.level, ctx.bosses);
+      return;
     }
   }
 
-  // 2. Enter Redone 360° Loop-de-Loop (Smooth Entry Ramp from either direction!)
-  const horizSpeed = Math.max(Math.abs(player.gsp), Math.abs(player.vx));
-  if (player.loopCooldown === 0 && horizSpeed >= 3.8) {
-    const ptx = Math.floor(player.x / TILE_SIZE);
-    const pty = Math.floor(player.y / TILE_SIZE);
-    for (let ty = Math.max(0, pty - 8); ty <= Math.min(ctx.level.height - 1, pty + 2); ty++) {
-      for (let tx = Math.max(0, ptx - 6); tx <= Math.min(ctx.level.width - 1, ptx + 2); tx++) {
-        if (ctx.grid[ty][tx] === TileType.LOOP_HEAD) {
-          const centerX = tx * TILE_SIZE + 96;
-          const centerY = ty * TILE_SIZE + 96;
-          const bottomY = ty * TILE_SIZE + 192;
-          const moveDir = (
-            Math.abs(player.gsp) >= Math.abs(player.vx)
-              ? Math.sign(player.gsp)
-              : Math.sign(player.vx)
-          ) as 1 | -1;
-          // Trigger as the player crosses the entry gate of the loop!
-          if (
-            Math.abs(player.x - centerX) <= 38 &&
-            Math.abs(player.y + PLAYER_HALF_H - bottomY) <= 44
-          ) {
-            player.inLoop = true;
-            player.loopDir = (moveDir || player.facing) as 1 | -1;
-            player.loopCenterX = centerX;
-            player.loopCenterY = centerY - PLAYER_HALF_H;
-            player.loopRadius = 74;
-            player.loopAngle = 0.08;
-            player.loopProgress = 0;
-            player.gsp = player.loopDir * Math.max(horizSpeed, 7.2);
-            player.state = 'roll';
-            soundFX.playSpinDashRev(3);
-            break;
-          }
-        }
-      }
-    }
-  }
+  // Ensure legacy inLoop flag stays disabled — all 360° loops now run via real curved physics & 2-plane tracking!
+  player.inLoop = false;
+  updateLoopPlaneState(player, ctx.grid, ctx.level);
 
   // 3. Wall Climb State (Knuckles)
   if (player.state === 'climb') {
@@ -1675,9 +1525,20 @@ export function updatePlayerPhysics(
     return;
   }
 
-  // 4. Ground Movement & Spin Dash / Peel-Out
+  const waterSpeedMul = player.inWater ? 0.62 : 1.0;
+  const waterAccMul = player.inWater ? 0.56 : 1.0;
+  const waterJumpMul = player.inWater ? 0.64 : 1.0;
+  const gravDir = player.gravityDir ?? 1;
+  const effTop = maxTop * waterSpeedMul;
+  const effAcc = acc * waterAccMul;
+
+  // 4. Ground Movement & Spin Dash / Peel-Out (or Coyote Jump!)
+  const wantsJump =
+    (input.jumpJustPressed || (player.jumpBufferTimer ?? 0) > 0) &&
+    (player.onGround || (player.coyoteTimer ?? 0) > 0);
+
   if (player.onGround) {
-    player.flyStamina = 360; // Full 6 seconds of responsive flight for Tails!
+    player.flyStamina = 360;
     player.flyBoostCooldown = 0;
     player.shieldActionUsed = false;
     player.hyperFlashUsed = false;
@@ -1687,7 +1548,6 @@ export function updatePlayerPhysics(
       player.vx = 0;
       player.spindashRev = Math.max(0, player.spindashRev - 0.015);
       if (input.jumpJustPressed) {
-        // Hyper Forms have no Spin Dash rev cap!
         player.spindashRev = player.isHyper
           ? player.spindashRev + 2.5
           : Math.min(8, player.spindashRev + 2);
@@ -1696,16 +1556,16 @@ export function updatePlayerPhysics(
           ctx.particles,
           'smoke',
           player.x - player.facing * 14,
-          player.y + 10,
+          player.y + 10 * gravDir,
           -player.facing * (2 + Math.random() * 2),
-          -Math.random() * 1.2,
+          -Math.random() * 1.2 * gravDir,
           '#E2E8F0',
           7,
           18
         );
       }
       if (!input.down) {
-        const launchSpeed = (8.4 + player.spindashRev * 0.62) * speedMul;
+        const launchSpeed = (8.4 + player.spindashRev * 0.62) * speedMul * waterSpeedMul;
         player.gsp = launchSpeed * player.facing;
         player.vx = player.gsp;
         player.state = 'roll';
@@ -1720,7 +1580,7 @@ export function updatePlayerPhysics(
       if (!input.up) {
         if (player.peeloutCharge >= 18) {
           const extraHyperBoost = player.isHyper ? (player.peeloutCharge - 18) * 0.45 : 0;
-          player.gsp = (11.2 + extraHyperBoost) * speedMul * player.facing;
+          player.gsp = (11.2 + extraHyperBoost) * speedMul * waterSpeedMul * player.facing;
           player.vx = player.gsp;
           player.state = 'dash';
           soundFX.playSpinDashRelease();
@@ -1730,13 +1590,14 @@ export function updatePlayerPhysics(
         player.peeloutCharge = 0;
       }
     } else {
+      // Slope & Curved Gravity Force along surface tangent!
       const sinA = Math.sin(player.groundAngle);
       if (player.state === 'roll') {
-        const sameSign = (player.gsp >= 0 && sinA >= 0) || (player.gsp < 0 && sinA < 0);
-        const rollFactor = sameSign ? 0.3125 : 0.095;
+        const sameSign = (player.gsp >= 0 && sinA * gravDir >= 0) || (player.gsp < 0 && sinA * gravDir < 0);
+        const rollFactor = (sameSign ? 0.3125 : 0.115) * gravDir;
         player.gsp += sinA * rollFactor;
       } else {
-        player.gsp += sinA * 0.14;
+        player.gsp += sinA * 0.14 * gravDir;
       }
 
       if (player.state === 'roll') {
@@ -1752,18 +1613,30 @@ export function updatePlayerPhysics(
       } else {
         if (input.left && !input.down) {
           if (player.gsp > 0) {
+            if (player.gsp > 3.6 && Math.abs(player.groundAngle) < 0.7) {
+              soundFX.playBrake();
+              if (Math.random() < 0.45) {
+                addParticle(ctx.particles, 'smoke', player.x + 6, player.y + 12 * gravDir, 0.8, -0.8 * gravDir, '#CBD5E1', 5, 12);
+              }
+            }
             player.gsp -= spec.dec;
             if (player.gsp <= 0) player.gsp = -0.5;
-          } else if (player.gsp > -maxTop) {
-            player.gsp = Math.max(-maxTop, player.gsp - acc);
+          } else if (player.gsp > -effTop) {
+            player.gsp = Math.max(-effTop, player.gsp - effAcc);
           }
           player.facing = -1;
         } else if (input.right && !input.down) {
           if (player.gsp < 0) {
+            if (player.gsp < -3.6 && Math.abs(player.groundAngle) < 0.7) {
+              soundFX.playBrake();
+              if (Math.random() < 0.45) {
+                addParticle(ctx.particles, 'smoke', player.x - 6, player.y + 12 * gravDir, -0.8, -0.8 * gravDir, '#CBD5E1', 5, 12);
+              }
+            }
             player.gsp += spec.dec;
             if (player.gsp >= 0) player.gsp = 0.5;
-          } else if (player.gsp < maxTop) {
-            player.gsp = Math.min(maxTop, player.gsp + acc);
+          } else if (player.gsp < effTop) {
+            player.gsp = Math.min(effTop, player.gsp + effAcc);
           }
           player.facing = 1;
         } else {
@@ -1796,8 +1669,8 @@ export function updatePlayerPhysics(
           }
         } else {
           if (input.down && Math.abs(player.gsp) > 1.2) {
+            soundFX.playRoll();
             player.state = 'roll';
-            soundFX.playSpinDashRev(1);
           } else if (Math.abs(player.gsp) >= 8.2) {
             player.state = 'dash';
           } else if (Math.abs(player.gsp) >= 4.5) {
@@ -1808,39 +1681,124 @@ export function updatePlayerPhysics(
         }
       }
 
+      // Dynamic Footstep & Steep Loop Whoosh Audio
+      if (player.state === 'walk' || player.state === 'run' || player.state === 'dash') {
+        const distAcc = (player.lastStepSoundDist ?? 0) + Math.abs(player.gsp);
+        if (distAcc >= 36) {
+          player.lastStepSoundDist = 0;
+          soundFX.playFootstep(Math.abs(player.gsp) / 9.5);
+        } else {
+          player.lastStepSoundDist = distAcc;
+        }
+      }
+      if (Math.abs(player.groundAngle) > 1.65 && Math.abs(player.gsp) > 4.5) {
+        soundFX.playLoopWhoosh(Math.abs(player.gsp) / 9);
+      }
+
+      // Jump FIRST (before low-speed detach) so pressing Jump while sticking/upside-down always launches cleanly!
       if (
-        input.jumpJustPressed &&
+        wantsJump &&
         player.state !== 'spindash' &&
         player.state !== 'peelout' &&
         player.state !== 'crouch' &&
         !(player.character === 'sonic' && player.state === 'lookup')
       ) {
-        const sinG = Math.sin(player.groundAngle);
         const cosG = Math.cos(player.groundAngle);
-        const jf = spec.jumpForce * jumpMul;
-        player.vx = player.gsp * cosG - jf * sinG;
-        player.vy = player.gsp * sinG - jf * cosG;
+        const sinG = Math.sin(player.groundAngle);
+        const nx = player.onCurveSurface
+          ? (player.surfaceNormalX ?? Math.sin(player.groundAngle))
+          : Math.sin(player.groundAngle);
+        const ny = player.onCurveSurface
+          ? (player.surfaceNormalY ?? -Math.cos(player.groundAngle) * gravDir)
+          : -Math.cos(player.groundAngle) * gravDir;
+        const upsideDownBoost = player.onCurveSurface && ny * gravDir > 0.25 ? 1.15 : 1.0;
+        const jf = spec.jumpForce * jumpMul * waterJumpMul * upsideDownBoost;
+        player.vx = player.gsp * cosG + jf * nx;
+        player.vy = player.gsp * sinG + jf * ny;
+        if (player.onCurveSurface && ny * gravDir > 0.25 && gravDir === 1) {
+          player.vy = Math.max(player.vy, jf * ny);
+        } else if (player.onCurveSurface && ny * gravDir > 0.25 && gravDir === -1) {
+          player.vy = Math.min(player.vy, jf * ny);
+        }
+        if (player.onCurveSurface) {
+          player.x += nx * 3;
+          player.y += ny * 3;
+        }
         player.onGround = false;
+        player.onCurveSurface = false;
+        player.curveDetachCooldown = 16;
         player.groundAngle = 0;
+        player.coyoteTimer = 0;
+        player.jumpBufferTimer = 0;
         player.state = 'jump';
         player.dropdashTimer = 0;
         soundFX.playJump();
       } else {
-        player.vx = player.gsp * Math.cos(player.groundAngle);
-        player.vy = player.gsp * Math.sin(player.groundAngle);
+        // Speed-gated curved wall/ceiling fall-off: stop sticking once speed gets too low!
+        const surfNy = player.onCurveSurface
+          ? (player.surfaceNormalY ?? -Math.cos(player.groundAngle) * gravDir)
+          : -Math.cos(player.groundAngle) * gravDir;
+        const surfNx = player.onCurveSurface
+          ? (player.surfaceNormalX ?? Math.sin(player.groundAngle))
+          : Math.sin(player.groundAngle);
+        const normalAgainstGrav = -surfNy * gravDir;
+        const shouldDetachLowSpeed = player.onCurveSurface
+          ? (normalAgainstGrav <= -0.05 && Math.abs(player.gsp) < CURVE_CEILING_STICK_MIN_SPEED) ||
+            (normalAgainstGrav <= 0.25 && Math.abs(player.gsp) < CURVE_WALL_STICK_MIN_SPEED)
+          : Math.abs(player.groundAngle) > 1.22 && Math.abs(player.gsp) < 2.6;
+
+        if (shouldDetachLowSpeed) {
+          player.vx = player.gsp * Math.cos(player.groundAngle) + surfNx * 0.55;
+          player.vy = player.gsp * Math.sin(player.groundAngle) + surfNy * 0.55;
+          player.x += surfNx * 2;
+          player.y += surfNy * 2;
+          player.onGround = false;
+          player.onCurveSurface = false;
+          player.curveDetachCooldown = 14;
+          player.groundAngle = 0;
+          player.state = 'roll';
+        } else {
+          player.vx = player.gsp * Math.cos(player.groundAngle);
+          player.vy = player.gsp * Math.sin(player.groundAngle);
+        }
       }
     }
   } else {
     // 5. Airborne Physics & Character / Shield Abilities
-    // Hyper Forms have no airborne speed cap!
+    if (wantsJump) {
+      // Coyote-time jump (also launches cleanly along recent surface normal if just leaving a curve!)
+      const jf = spec.jumpForce * jumpMul * waterJumpMul;
+      const nx = player.surfaceNormalX ?? 0;
+      const ny = player.surfaceNormalY ?? -gravDir;
+      const nLen = Math.hypot(nx, ny);
+      if (nLen > 0.5 && (Math.abs(nx) > 0.12 || ny * gravDir > 0.15)) {
+        const unx = nx / nLen;
+        const uny = ny / nLen;
+        const mult = uny * gravDir > 0.25 ? 1.15 : 1.0;
+        player.vx += jf * mult * unx;
+        player.vy = player.vy * 0.35 + jf * mult * uny;
+        player.x += unx * 2.5;
+        player.y += uny * 2.5;
+      } else {
+        player.vy = -jf * gravDir;
+      }
+      player.onGround = false;
+      player.onCurveSurface = false;
+      player.curveDetachCooldown = 16;
+      player.groundAngle = 0;
+      player.coyoteTimer = 0;
+      player.jumpBufferTimer = 0;
+      player.state = 'jump';
+      player.dropdashTimer = 0;
+      soundFX.playJump();
+    }
+
     const airSpeedCap = player.isHyper
       ? Number.POSITIVE_INFINITY
       : player.character === 'tails' && (player.state === 'fly' || player.state === 'fly_tired')
-      ? player.isSuper
-        ? 9.5
-        : 7.0
-      : maxTop;
-    const airAcc = spec.airAcc * (player.isHyper ? 2.2 : 1.0);
+      ? (player.isSuper ? 9.5 : 7.0) * waterSpeedMul
+      : effTop;
+    const airAcc = spec.airAcc * (player.isHyper ? 2.2 : 1.0) * waterAccMul;
 
     if (player.state !== 'ray_glide') {
       if (input.left) {
@@ -1852,8 +1810,9 @@ export function updatePlayerPhysics(
       }
     }
 
-    if (!input.jumpHeld && player.vy < -4.0 && player.state === 'jump') {
-      player.vy = -4.0;
+    if (!input.jumpHeld && player.state === 'jump') {
+      if (gravDir === 1 && player.vy < -4.0) player.vy = -4.0;
+      else if (gravDir === -1 && player.vy > 4.0) player.vy = 4.0;
     }
 
     if (player.character === 'sonic') {
@@ -2099,37 +2058,115 @@ export function updatePlayerPhysics(
       }
     }
 
-    // Apply Gravity
+    // Apply Gravity (Supports Underwater Buoyancy & Anti-Gravity Flip!)
+    const gScale = (player.inWater ? 0.38 : 1.0) * gravDir;
+    const maxFall = player.inWater ? 6.2 : 14.5;
     if (player.state === 'fly') {
-      player.vy = Math.min(3.8, player.vy + 0.11);
+      player.vy = gravDir === 1 ? Math.min(3.8, player.vy + 0.11 * gScale) : Math.max(-3.8, player.vy + 0.11 * gScale);
     } else if (player.state === 'fly_tired') {
-      player.vy = Math.min(4.2, player.vy + 0.2);
+      player.vy = gravDir === 1 ? Math.min(4.2, player.vy + 0.2 * gScale) : Math.max(-4.2, player.vy + 0.2 * gScale);
     } else if (player.state === 'glide') {
-      player.vy = Math.min(1.15, player.vy + 0.09);
+      player.vy = gravDir === 1 ? Math.min(1.15, player.vy + 0.09 * gScale) : Math.max(-1.15, player.vy + 0.09 * gScale);
     } else if (player.state === 'ray_glide') {
-      player.vy = Math.min(8.6, player.vy + 0.06);
+      player.vy = gravDir === 1 ? Math.min(8.6, player.vy + 0.06 * gScale) : Math.max(-8.6, player.vy + 0.06 * gScale);
     } else if (player.state === 'hammer_drop') {
-      player.vy = Math.min(15.5, player.vy + 0.55);
+      player.vy = gravDir === 1 ? Math.min(15.5, player.vy + 0.55 * gScale) : Math.max(-15.5, player.vy + 0.55 * gScale);
     } else {
-      player.vy = Math.min(14, player.vy + spec.gravity);
+      player.vy += spec.gravity * gScale;
+      if (gravDir === 1) player.vy = Math.min(maxFall, player.vy);
+      else player.vy = Math.max(-maxFall, player.vy);
     }
   }
 
-  // 6. Integrate Velocity & Resolve Collisions (Substepped for high speeds & Hyper form!)
+  // 6. Integrate Velocity & Unified Curved/Tile Collision Resolver (Max 4px/substep anti-tunneling!)
   const maxStepVel = Math.max(Math.abs(player.vx), Math.abs(player.vy));
-  const substeps = Math.max(1, Math.min(12, Math.ceil(maxStepVel / 6)));
+  const substeps = Math.max(1, Math.min(20, Math.ceil(maxStepVel / 4)));
   for (let s = 0; s < substeps; s++) {
     const prevSubX = player.x;
     player.x += player.vx / substeps;
     player.y += player.vy / substeps;
 
+    updateLoopPlaneState(player, ctx.grid, ctx.level);
+
     if (player.onGround) {
-      // Snap vertical height to slopes FIRST when grounded so horizontal sensors never clip slope seams!
-      resolveVerticalCollision(player, ctx);
-      resolveHorizontalCollision(player, ctx);
+      // Query real curved terrain surface first
+      const curveHit = queryCurveGroundSurface(player.x, player.y, player, ctx.grid, ctx.level);
+      const steepCurve = player.onCurveSurface && Math.abs(player.groundAngle) > 0.55;
+
+      if (curveHit && (steepCurve || curveHit.isLoopTrack || !player.onCurveSurface || Math.abs(curveHit.signedDist - PLAYER_COLLISION_RADIUS) <= 14)) {
+        const exitDir = player.loopEntryDir || Math.sign(player.gsp) || player.facing;
+        const pastLoopBottomExit =
+          curveHit.isLoopTrack &&
+          (player.loopPlane ?? 0) === 1 &&
+          player.y - curveHit.centerY > curveHit.trackRadius * 0.4 &&
+          (player.x - curveHit.centerX) * exitDir >= -8;
+
+        const flatFloorNearBottom =
+          Math.abs(curveHit.groundAngle) < 0.35 &&
+          getTileAt(ctx.grid, Math.floor(player.x / TILE_SIZE), Math.floor((player.y + PLAYER_HALF_H + 6) / TILE_SIZE)) !== TileType.EMPTY;
+
+        // Stick to steep/upside-down curved objects when fast enough; detach cleanly at low speeds!
+        const normalAgainstGrav = -curveHit.ny * gravDir;
+        const minStickSpd =
+          normalAgainstGrav <= -0.05
+            ? CURVE_CEILING_STICK_MIN_SPEED
+            : normalAgainstGrav <= 0.25
+            ? CURVE_WALL_STICK_MIN_SPEED
+            : 0;
+        const lostCurveStick =
+          minStickSpd > 0 && (curveHit.isOneWay || Math.abs(player.gsp) < minStickSpd);
+
+        if (pastLoopBottomExit || (flatFloorNearBottom && curveHit.isLoopTrack && (player.loopPlane ?? 0) === 1 && Math.abs(player.gsp) > 0.5)) {
+          // Seamless handoff from loop exit onto flat ground or straight exit flight!
+          player.onCurveSurface = false;
+          player.groundAngle = 0;
+          player.surfaceNormalX = 0;
+          player.surfaceNormalY = -gravDir;
+          player.vx = player.gsp;
+          player.vy = 0;
+          resolveVerticalCollision(player, ctx);
+          resolveHorizontalCollision(player, ctx);
+        } else if (lostCurveStick) {
+          player.onGround = false;
+          player.onCurveSurface = false;
+          player.curveDetachCooldown = 14;
+          player.x += curveHit.nx * 2;
+          player.y += curveHit.ny * 2;
+          player.vx = Math.cos(player.groundAngle) * player.gsp + curveHit.nx * 0.55;
+          player.vy = Math.sin(player.groundAngle) * player.gsp + curveHit.ny * 0.55;
+          player.groundAngle = 0;
+          player.state = 'roll';
+        } else {
+          player.x = curveHit.surfaceX + curveHit.nx * PLAYER_COLLISION_RADIUS;
+          player.y = curveHit.surfaceY + curveHit.ny * PLAYER_COLLISION_RADIUS;
+          player.groundAngle = curveHit.groundAngle;
+          player.surfaceNormalX = curveHit.nx;
+          player.surfaceNormalY = curveHit.ny;
+          player.onGround = true;
+          player.onCurveSurface = true;
+          player.vx = Math.cos(player.groundAngle) * player.gsp;
+          player.vy = Math.sin(player.groundAngle) * player.gsp;
+          if (Math.abs(player.groundAngle) < 0.55) {
+            resolveHorizontalCollision(player, ctx);
+          }
+        }
+      } else {
+        const wasOnSteepCurve = player.onCurveSurface && Math.abs(player.groundAngle) > 1.25;
+        player.onCurveSurface = false;
+        resolveVerticalCollision(player, ctx);
+        if (wasOnSteepCurve && !player.onGround) {
+          player.curveDetachCooldown = 14;
+        }
+        if (!player.onCurveSurface && Math.abs(player.groundAngle) < 0.65) {
+          resolveHorizontalCollision(player, ctx);
+        }
+      }
     } else {
+      resolveCurveSolidsForAirborne(player, ctx.grid, ctx.level);
       resolveHorizontalCollision(player, ctx);
-      resolveVerticalCollision(player, ctx);
+      if (!player.onGround) {
+        resolveVerticalCollision(player, ctx);
+      }
     }
 
     // Check 3-Block-Tall One-Way Doors: once the player goes through a door column, all 3 blocks become SOLID!
@@ -2141,6 +2178,11 @@ export function updatePlayerPhysics(
     // 8. Badnik & Boss Interactions
     interactWithBadniks(player, ctx);
     interactWithBosses(player, ctx);
+  }
+
+  // Dynamic landing thud SFX when touching down cleanly
+  if (!startOnGround && player.onGround && Math.abs(startVy) > 2.6) {
+    soundFX.playLand(Math.abs(startVy));
   }
 
   // If forcedCutsceneRun is active and Sonic hits a step/obstacle, auto-hop so he always reaches the Goal Signpost!
@@ -2327,6 +2369,69 @@ function resolveHorizontalCollision(player: PlayerEntity, ctx: StepContext) {
 }
 
 function resolveVerticalCollision(player: PlayerEntity, ctx: StepContext) {
+  // Gravity-Inverted Ceiling Standing Support (for Gravity Flip Field!)
+  if ((player.gravityDir ?? 1) === -1) {
+    const headY = player.y - PLAYER_HALF_H;
+    const txC = Math.floor(player.x / TILE_SIZE);
+    const tyHead = Math.floor(headY / TILE_SIZE);
+    if (player.vy > 0) {
+      const floorTile = getTileAt(ctx.grid, txC, Math.floor((player.y + PLAYER_HALF_H) / TILE_SIZE));
+      if (isSolidTile(floorTile)) {
+        player.y = Math.floor((player.y + PLAYER_HALF_H) / TILE_SIZE) * TILE_SIZE - PLAYER_HALF_H;
+        player.vy = 0;
+      }
+      if (!player.onGround) return;
+    }
+    const checkRows = player.onGround ? [tyHead + 1, tyHead, tyHead - 1] : [tyHead, tyHead - 1];
+    let ceilingY: number | null = null;
+    for (const r of checkRows) {
+      const t = getTileAt(ctx.grid, txC, r);
+      if (isSolidTile(t)) {
+        const bottomEdge = (r + 1) * TILE_SIZE;
+        if (headY <= bottomEdge + 16 && headY >= bottomEdge - 18) {
+          ceilingY = bottomEdge;
+          break;
+        }
+      }
+    }
+    if (ceilingY !== null) {
+      const wasAir = !player.onGround;
+      player.y = ceilingY + PLAYER_HALF_H;
+      player.groundAngle = 0;
+      player.surfaceNormalX = 0;
+      player.surfaceNormalY = 1;
+      player.onGround = true;
+      if (wasAir) {
+        player.gsp = player.vx;
+        if (player.state !== 'roll' && player.state !== 'spindash') {
+          player.state = Math.abs(player.gsp) > 0.5 ? 'run' : 'idle';
+        }
+      }
+      player.vy = 0;
+      return;
+    }
+    const curveCeil = queryCurveGroundSurface(player.x, player.y, player, ctx.grid, ctx.level);
+    if (curveCeil && curveCeil.ny > 0.25 && Math.abs(curveCeil.signedDist - PLAYER_COLLISION_RADIUS) <= 18) {
+      const wasAir = !player.onGround;
+      player.x = curveCeil.surfaceX + curveCeil.nx * PLAYER_COLLISION_RADIUS;
+      player.y = curveCeil.surfaceY + curveCeil.ny * PLAYER_COLLISION_RADIUS;
+      player.groundAngle = curveCeil.groundAngle;
+      player.surfaceNormalX = curveCeil.nx;
+      player.surfaceNormalY = curveCeil.ny;
+      player.onGround = true;
+      player.onCurveSurface = true;
+      if (wasAir) {
+        player.gsp = player.vx * Math.cos(curveCeil.groundAngle) + player.vy * Math.sin(curveCeil.groundAngle);
+      }
+      player.vx = player.gsp * Math.cos(player.groundAngle);
+      player.vy = player.gsp * Math.sin(player.groundAngle);
+      return;
+    }
+    player.onGround = false;
+    player.groundAngle = 0;
+    return;
+  }
+
   if (player.vy < 0) {
     const topY = player.y - PLAYER_HALF_H;
     const tx = Math.floor(player.x / TILE_SIZE);
@@ -2410,6 +2515,9 @@ function resolveVerticalCollision(player: PlayerEntity, ctx: StepContext) {
     player.y = bestSurface.surfaceY - PLAYER_HALF_H;
     player.groundAngle = bestSurface.angle;
     player.onGround = true;
+    player.onCurveSurface = false;
+    player.surfaceNormalX = Math.sin(bestSurface.angle);
+    player.surfaceNormalY = -Math.cos(bestSurface.angle) * (player.gravityDir ?? 1);
 
     if (bestSurface.tile === TileType.SPIKES_UP) {
       // Only damage player if they actually landed on or stepped into the spike bed
@@ -2656,6 +2764,9 @@ function resolveVerticalCollision(player: PlayerEntity, ctx: StepContext) {
               player.vy = 0;
               player.groundAngle = 0;
               player.onGround = true;
+              player.onCurveSurface = false;
+              player.surfaceNormalX = 0;
+              player.surfaceNormalY = -(player.gravityDir ?? 1);
               if (wasAirborne) {
                 player.gsp = player.vx;
                 if (player.state !== 'roll' && player.state !== 'spindash') {
@@ -2673,8 +2784,46 @@ function resolveVerticalCollision(player: PlayerEntity, ctx: StepContext) {
     }
 
     if (!landedOnDynamicPlatform) {
-      player.onGround = false;
-      player.groundAngle = 0;
+      // Seamless handoff to curved terrain (both convex & concave) if fast enough!
+      const gravDir = player.gravityDir ?? 1;
+      const curveFallback = (player.curveDetachCooldown ?? 0) === 0
+        ? queryCurveGroundSurface(player.x, player.y, player, ctx.grid, ctx.level)
+        : null;
+      const tangVelFallback = curveFallback
+        ? Math.abs(
+            player.vx * Math.cos(curveFallback.groundAngle) +
+              player.vy * Math.sin(curveFallback.groundAngle)
+          )
+        : 0;
+      const validCurveLand =
+        curveFallback &&
+        Math.abs(curveFallback.signedDist - PLAYER_COLLISION_RADIUS) <= 14 &&
+        (-curveFallback.ny * gravDir > 0.25 ||
+          (!curveFallback.isOneWay &&
+            tangVelFallback >=
+              (player.onGround
+                ? -curveFallback.ny * gravDir <= -0.05
+                  ? CURVE_CEILING_STICK_MIN_SPEED
+                  : CURVE_WALL_STICK_MIN_SPEED
+                : CURVE_AIR_STEEP_ATTACH_MIN_SPEED)));
+      if (validCurveLand && curveFallback) {
+        const wasAir = !player.onGround;
+        player.x = curveFallback.surfaceX + curveFallback.nx * PLAYER_COLLISION_RADIUS;
+        player.y = curveFallback.surfaceY + curveFallback.ny * PLAYER_COLLISION_RADIUS;
+        player.groundAngle = curveFallback.groundAngle;
+        player.surfaceNormalX = curveFallback.nx;
+        player.surfaceNormalY = curveFallback.ny;
+        player.onGround = true;
+        player.onCurveSurface = true;
+        if (wasAir) {
+          player.gsp = player.vx * Math.cos(curveFallback.groundAngle) + player.vy * Math.sin(curveFallback.groundAngle);
+        }
+        player.vx = player.gsp * Math.cos(player.groundAngle);
+        player.vy = player.gsp * Math.sin(player.groundAngle);
+      } else {
+        player.onGround = false;
+        player.groundAngle = 0;
+      }
     }
   }
 }
@@ -3129,14 +3278,10 @@ function collectNearbyTiles(player: PlayerEntity, ctx: StepContext) {
         case TileType.GIMMICK_CRUSHER: {
           // Marble Zone Stomping Crusher Pillar bottom spikes hazard
           const crusherExtend = Math.sin(ctx.elapsedMs * 0.005 + tx * 1.3);
-          const extensionPx = Math.max(0, crusherExtend) * 28;
-          const crusherBottomY = (ty + 1) * TILE_SIZE + extensionPx;
-          const playerTopY = player.y - PLAYER_HALF_H;
           if (
             crusherExtend > 0.35 &&
-            Math.abs(player.x - tileCenterX) < 14 &&
-            playerTopY <= crusherBottomY + 4 &&
-            player.y >= crusherBottomY - 12
+            Math.abs(player.x - tileCenterX) < 16 &&
+            player.y > tileCenterY + 4
           ) {
             hurtPlayer(player, ctx);
           }
@@ -3392,8 +3537,11 @@ function interactWithBadniks(player: PlayerEntity, ctx: StepContext) {
         if (!player.onGround && player.vy > 0) {
           player.vy = -6.4;
         }
-        soundFX.playPop();
-        addParticle(ctx.particles, 'pop', b.x, b.y, 0, 0, '#F8FAFC', 20, 18);
+        soundFX.playEnemyDestroy();
+        addParticle(ctx.particles, 'pop', b.x, b.y, 0, 0, '#F8FAFC', 22, 18);
+        addParticle(ctx.particles, 'smoke', b.x - 5, b.y - 3, -1.2, -1.6, '#CBD5E1', 8, 22);
+        addParticle(ctx.particles, 'smoke', b.x + 5, b.y - 2, 1.3, -1.4, '#94A3B8', 7, 20);
+        addParticle(ctx.particles, 'sparkle', b.x, b.y - 4, (Math.random() - 0.5) * 2, -2.4, '#38BDF8', 6, 28);
         addParticle(
           ctx.particles,
           'score_popup',
@@ -3525,9 +3673,7 @@ function interactWithBosses(player: PlayerEntity, ctx: StepContext) {
         '#EF4444',
         14,
         55,
-        boss.customConfig
-          ? `${boss.customConfig.name.toUpperCase()} ENGAGED!`
-          : boss.bossType === 'silversonic'
+        boss.bossType === 'silversonic'
           ? 'SILVER SONIC ACTIVATED!'
           : boss.bossType === 'deathegg'
           ? 'FINAL BOSS: DEATH EGG ROBOT!'
@@ -3535,121 +3681,11 @@ function interactWithBosses(player: PlayerEntity, ctx: StepContext) {
       );
     }
 
-    // A boss that has not been engaged cannot damage or interact with the player!
-    if (!boss.engaged) {
+    // A boss that has not been engaged and is outside the player's immediate radius cannot damage the player
+    if (!boss.engaged && !inArena && Math.hypot(player.x - boss.x, player.y - boss.y) > 280) {
       continue;
     }
 
-    // 0. Custom Boss Attached Bumpers & Lethal Spikes Hazards
-    if (boss.customConfig) {
-      const cfg = boss.customConfig;
-      const bScale = cfg.scale || 1.0;
-      const attach = cfg.attachments;
-      const bounciness = cfg.bumperBounciness || 12;
-
-      // Check Attached Bumpers (Deflects & Launches Player)
-      let hitBumper = false;
-      if (
-        attach.bumpersLeft &&
-        Math.hypot(player.x - (boss.x - 30 * bScale), player.y - boss.y) < 26 * bScale
-      ) {
-        hitBumper = true;
-        player.vx = -bounciness;
-        player.vy = -bounciness * 0.7;
-      } else if (
-        attach.bumpersRight &&
-        Math.hypot(player.x - (boss.x + 30 * bScale), player.y - boss.y) < 26 * bScale
-      ) {
-        hitBumper = true;
-        player.vx = bounciness;
-        player.vy = -bounciness * 0.7;
-      } else if (
-        attach.bumpersTop &&
-        Math.hypot(player.x - boss.x, player.y - (boss.y - 28 * bScale)) < 26 * bScale
-      ) {
-        hitBumper = true;
-        player.vy = -bounciness;
-        player.vx = (player.x < boss.x ? -1 : 1) * 6;
-      } else if (
-        attach.bumpersBottom &&
-        Math.hypot(player.x - boss.x, player.y - (boss.y + 24 * bScale)) < 26 * bScale
-      ) {
-        hitBumper = true;
-        player.vy = bounciness * 0.8;
-      }
-
-      if (hitBumper) {
-        player.onGround = false;
-        player.gsp = player.vx;
-        player.state = 'jump';
-        soundFX.playBumper();
-        player.score += 10;
-        addParticle(ctx.particles, 'sparkle', player.x, player.y, 0, -1, '#38BDF8', 16, 25);
-        addParticle(
-          ctx.particles,
-          'score_popup',
-          player.x,
-          player.y - 14,
-          0,
-          -1,
-          '#38BDF8',
-          11,
-          28,
-          '+10 BUMPER!'
-        );
-        continue;
-      }
-
-      // Check Attached Spikes (Lethal damage unless Super / Invincible)
-      // Only damage when player actually contacts the spike attachment coordinates on the boss chassis
-      let hitSpike = false;
-      if (!player.isSuper && player.invincibleTimer === 0) {
-        if (
-          attach.spikesTop &&
-          Math.hypot(player.x - boss.x, player.y - (boss.y - 28 * bScale)) < 24 * bScale
-        ) {
-          hitSpike = true;
-        } else if (
-          attach.spikesBottom &&
-          Math.hypot(player.x - boss.x, player.y - (boss.y + 24 * bScale)) < 24 * bScale
-        ) {
-          hitSpike = true;
-        } else if (
-          attach.spikesFront &&
-          Math.hypot(
-            player.x - (boss.x + boss.facing * (28 * bScale)),
-            player.y - boss.y
-          ) < 24 * bScale
-        ) {
-          hitSpike = true;
-        } else if (
-          attach.spikesRear &&
-          Math.hypot(
-            player.x - (boss.x - boss.facing * (28 * bScale)),
-            player.y - boss.y
-          ) < 24 * bScale
-        ) {
-          hitSpike = true;
-        }
-      }
-
-      if (hitSpike) {
-        addParticle(
-          ctx.particles,
-          'score_popup',
-          player.x,
-          player.y - 20,
-          0,
-          -1.2,
-          '#EF4444',
-          12,
-          32,
-          'SPIKED BY BOSS!'
-        );
-        hurtPlayer(player, ctx);
-        continue;
-      }
-    }
 
     // 1. Check collision with Boss Under-Attachment / Spike / Claw Hazards!
     if (boss.bossType === 'silversonic') {
@@ -4240,30 +4276,11 @@ function interactWithBosses(player: PlayerEntity, ctx: StepContext) {
       }
     }
 
-    // 2. Check collision with Boss Core / Weak Point Hitbox & Contact Hurtbox
-    const hitbox = boss.customConfig?.hitbox;
-    const bScale = boss.customConfig ? (boss.customConfig.scale || 1.0) : 1.0;
+    // 2. Check collision with Boss Core / Cockpit / Torso
     const coreY = boss.y;
-    const weakX = hitbox ? boss.x + (hitbox.coreOffsetX || 0) * bScale * boss.facing : boss.x;
-    const weakY = hitbox ? boss.y + (hitbox.coreOffsetY || 0) * bScale : coreY;
-    const weakRadius = hitbox
-      ? (hitbox.coreRadius || 28) * bScale
-      : boss.customConfig
-      ? bScale * 28
-      : boss.bossType === 'silversonic'
-      ? 26
-      : 30;
-
-    const contactX = hitbox ? boss.x + (hitbox.contactOffsetX || 0) * bScale * boss.facing : boss.x;
-    const contactY = hitbox ? boss.y + (hitbox.contactOffsetY || 0) * bScale : coreY;
-    const contactRadius = hitbox
-      ? (hitbox.contactDamageRadius || 26) * bScale
-      : weakRadius * 0.95;
-
-    const distToWeak = Math.hypot(player.x - weakX, player.y - weakY);
-    const distToContact = Math.hypot(player.x - contactX, player.y - contactY);
-
-    if (distToWeak < weakRadius) {
+    const hitRadius = boss.bossType === 'silversonic' ? 26 : 30;
+    const distToPod = Math.hypot(player.x - boss.x, player.y - coreY);
+    if (distToPod < hitRadius) {
       if (isAttacking) {
         if (boss.invulnTimer === 0) {
           // Hyper Forms deal 2x damage to bosses!
@@ -4312,62 +4329,6 @@ function interactWithBosses(player: PlayerEntity, ctx: StepContext) {
               );
             }
 
-            if (boss.customConfig) {
-              const reward = boss.customConfig.defeatReward;
-              if (reward === 'ring_shower_20') {
-                for (let r = 0; r < 20; r++) {
-                  const ang = (r / 20) * Math.PI * 2;
-                  const spd = 2.5 + Math.random() * 4.5;
-                  ctx.scatteredRings.push({
-                    id: Math.floor(Math.random() * 1000000),
-                    x: boss.x,
-                    y: coreY,
-                    vx: Math.cos(ang) * spd,
-                    vy: Math.sin(ang) * spd - 3,
-                    timer: 300,
-                  });
-                }
-                addParticle(
-                  ctx.particles,
-                  'score_popup',
-                  boss.x,
-                  coreY - 44,
-                  0,
-                  -1,
-                  '#FACC15',
-                  13,
-                  60,
-                  '+20 RINGS SHOWER!'
-                );
-              } else if (reward === 'giant_ring') {
-                addParticle(
-                  ctx.particles,
-                  'score_popup',
-                  boss.x,
-                  coreY - 44,
-                  0,
-                  -1,
-                  '#F59E0B',
-                  14,
-                  75,
-                  'SPECIAL STAGE RING UNLOCKED!'
-                );
-              } else if (reward === 'chaos_emerald') {
-                addParticle(
-                  ctx.particles,
-                  'score_popup',
-                  boss.x,
-                  coreY - 44,
-                  0,
-                  -1,
-                  '#10B981',
-                  14,
-                  75,
-                  'CHAOS EMERALD RECOVERED!'
-                );
-              }
-            }
-
             addParticle(
               ctx.particles,
               'score_popup',
@@ -4378,9 +4339,7 @@ function interactWithBosses(player: PlayerEntity, ctx: StepContext) {
               '#FACC15',
               14,
               65,
-              boss.customConfig
-                ? `${boss.customConfig.name.toUpperCase()} DEFEATED +1000!`
-                : boss.bossType === 'silversonic'
+              boss.bossType === 'silversonic'
                 ? 'SILVER SONIC DEFEATED +1000!'
                 : boss.bossType === 'marble'
                 ? 'MARBLE BOSS DEFEATED +1000!'
@@ -4392,15 +4351,6 @@ function interactWithBosses(player: PlayerEntity, ctx: StepContext) {
             );
           }
         }
-      } else {
-        hurtPlayer(player, ctx);
-      }
-    } else if (distToContact < contactRadius) {
-      if (isAttacking && (player.isSuper || player.invincibleTimer > 0)) {
-        player.vx = (player.x < contactX ? -1 : 1) * 4.5;
-        player.vy = -4.5;
-        player.gsp = player.vx;
-        addParticle(ctx.particles, 'sparkle', player.x, player.y, -player.vx * 0.3, -1.5, '#FACC15', 6, 16);
       } else {
         hurtPlayer(player, ctx);
       }
@@ -4498,6 +4448,10 @@ function interactWithProjectiles(player: PlayerEntity, ctx: StepContext) {
 }
 
 export function updateWorldEntities(ctx: StepContext) {
+  if (ctx.gimmicks && ctx.gimmicks.length > 0) {
+    updateGimmicksWorld(ctx.gimmicks, ctx.players, ctx.particles);
+  }
+
   // Update Badniks
   for (const b of ctx.badniks) {
     if (!b.alive) continue;
@@ -4917,242 +4871,6 @@ export function updateWorldEntities(ctx: StepContext) {
     if (boss.invulnTimer > 0) boss.invulnTimer--;
     boss.attackTimer++;
 
-    // Custom Boss AI Movement & Weapon Attacks
-    if (boss.customConfig) {
-      const cfg = boss.customConfig;
-      const target = ctx.players[0];
-      const leftBound = boss.arenaLeft + 44;
-      const rightBound = boss.arenaRight - 44;
-      const spd = cfg.moveSpeed || 3.5;
-
-      // 1. Movement AI Patterns
-      if (cfg.movementAI === 'silversonic_dash') {
-        const cycle = boss.attackTimer % 240;
-        if (cycle < 70) {
-          boss.x += boss.facing * (spd * 1.2);
-          boss.y = boss.startY;
-          boss.ballSwingAngle = 0;
-          if (boss.x <= leftBound) {
-            boss.x = leftBound;
-            boss.facing = 1;
-          } else if (boss.x >= rightBound) {
-            boss.x = rightBound;
-            boss.facing = -1;
-          }
-        } else if (cycle < 120) {
-          boss.y = boss.startY;
-          if (target) boss.facing = (target.x >= boss.x ? 1 : -1) as 1 | -1;
-        } else if (cycle < 180) {
-          boss.x += boss.facing * (spd * 1.4);
-          boss.y = boss.startY - Math.abs(Math.sin((cycle - 120) * 0.15)) * 28;
-          boss.ballSwingAngle += 0.45;
-          if (boss.x <= leftBound) {
-            boss.x = leftBound;
-            boss.facing = 1;
-          } else if (boss.x >= rightBound) {
-            boss.x = rightBound;
-            boss.facing = -1;
-          }
-        } else {
-          const leapProgress = (cycle - 180) / 60;
-          boss.x += boss.facing * spd;
-          boss.y = boss.startY - Math.sin(leapProgress * Math.PI) * 96;
-          boss.ballSwingAngle += 0.35;
-          if (boss.x <= leftBound) {
-            boss.x = leftBound;
-            boss.facing = 1;
-          } else if (boss.x >= rightBound) {
-            boss.x = rightBound;
-            boss.facing = -1;
-          }
-        }
-      } else if (cfg.movementAI === 'bounce_frenzy') {
-        if (!boss.vx || Math.abs(boss.vx) < 1) boss.vx = spd * boss.facing;
-        if (!boss.vy || Math.abs(boss.vy) < 1) boss.vy = spd * 0.8;
-        boss.x += boss.vx;
-        boss.y += boss.vy;
-        if (boss.x <= leftBound) {
-          boss.x = leftBound;
-          boss.vx = Math.abs(boss.vx);
-          boss.facing = 1;
-          soundFX.playBumper();
-        } else if (boss.x >= rightBound) {
-          boss.x = rightBound;
-          boss.vx = -Math.abs(boss.vx);
-          boss.facing = -1;
-          soundFX.playBumper();
-        }
-        if (boss.y <= boss.startY - 110) {
-          boss.y = boss.startY - 110;
-          boss.vy = Math.abs(boss.vy);
-          soundFX.playBumper();
-        } else if (boss.y >= boss.startY + 50) {
-          boss.y = boss.startY + 50;
-          boss.vy = -Math.abs(boss.vy);
-          soundFX.playBumper();
-        }
-      } else if (cfg.movementAI === 'sine_patrol') {
-        boss.x += boss.facing * spd;
-        boss.y = boss.startY + Math.sin(boss.attackTimer * 0.08) * 36;
-        if (boss.x <= leftBound) {
-          boss.x = leftBound;
-          boss.facing = 1;
-        } else if (boss.x >= rightBound) {
-          boss.x = rightBound;
-          boss.facing = -1;
-        }
-      } else if (cfg.movementAI === 'drill_charge') {
-        const cycle = boss.attackTimer % 180;
-        if (cycle < 60) {
-          boss.ballSwingAngle += 0.6;
-          if (target) boss.facing = (target.x >= boss.x ? 1 : -1) as 1 | -1;
-        } else if (cycle < 130) {
-          boss.x += boss.facing * (spd * 1.5);
-          boss.ballSwingAngle += 0.8;
-          if (boss.x <= leftBound) {
-            boss.x = leftBound;
-            boss.facing = 1;
-          } else if (boss.x >= rightBound) {
-            boss.x = rightBound;
-            boss.facing = -1;
-          }
-        } else {
-          boss.y = boss.startY - Math.sin(((cycle - 130) / 50) * Math.PI) * 40;
-        }
-      } else if (cfg.movementAI === 'chemical_piston') {
-        const cycle = boss.attackTimer % 200;
-        if (cycle < 80) {
-          boss.x += boss.facing * (spd * 0.8);
-          if (boss.x <= leftBound) {
-            boss.x = leftBound;
-            boss.facing = 1;
-          } else if (boss.x >= rightBound) {
-            boss.x = rightBound;
-            boss.facing = -1;
-          }
-        } else if (cycle < 140) {
-          boss.y = boss.startY + Math.sin((cycle - 80) * 0.1) * 32;
-        } else {
-          boss.y = boss.startY;
-          if (target) boss.facing = (target.x >= boss.x ? 1 : -1) as 1 | -1;
-        }
-      } else if (cfg.movementAI === 'magma_dropper') {
-        boss.x += boss.facing * spd;
-        boss.y = boss.startY + Math.sin(boss.attackTimer * 0.06) * 26;
-        if (boss.x <= leftBound) {
-          boss.x = leftBound;
-          boss.facing = 1;
-        } else if (boss.x >= rightBound) {
-          boss.x = rightBound;
-          boss.facing = -1;
-        }
-      } else {
-        // Classic Eggmobile hover
-        boss.x += boss.facing * spd;
-        boss.y = boss.startY + Math.sin(boss.attackTimer * 0.05) * 20;
-        boss.ballSwingAngle = Math.sin(boss.attackTimer * 0.08) * 0.4;
-        if (boss.x <= leftBound) {
-          boss.x = leftBound;
-          boss.facing = 1;
-        } else if (boss.x >= rightBound) {
-          boss.x = rightBound;
-          boss.facing = -1;
-        }
-      }
-
-      // Guarantee custom bosses never dip into the floor
-      const bScale = cfg.scale || 1.0;
-      let minFloorClearance = Math.round(bScale * 26);
-      if (cfg.movementAI === 'deathegg_mech') {
-        minFloorClearance = Math.round(bScale * 44);
-      } else if (cfg.movementAI === 'silversonic_dash') {
-        minFloorClearance = Math.round(bScale * 26);
-      } else {
-        minFloorClearance = Math.round(Math.max(50, bScale * 58));
-      }
-      const safeFloorY = (boss.mechFloorY || (boss.startY + 64)) - minFloorClearance;
-      if (boss.y > safeFloorY) {
-        boss.y = safeFloorY;
-        if (boss.vy && boss.vy > 0) boss.vy = -Math.abs(boss.vy);
-      }
-
-      // 2. Offensive Weapon Attacks
-      const interval = Math.max(25, cfg.attackInterval || 80);
-      if (
-        boss.attackTimer % interval === 0 &&
-        target &&
-        Math.hypot(target.x - boss.x, target.y - boss.y) < 550
-      ) {
-        if (cfg.attackType === 'plasma_fire') {
-          soundFX.playLaser();
-          ctx.projectiles.push({
-            id: nextProjectileId++,
-            x: boss.x + boss.facing * 18,
-            y: boss.y,
-            vx: boss.facing * 5.2,
-            vy: (target.y - boss.y) * 0.015,
-            color: cfg.glowColor || '#38BDF8',
-            radius: 7,
-            life: 90,
-          });
-        } else if (cfg.attackType === 'magma_bomb') {
-          soundFX.playLavaBurn();
-          ctx.projectiles.push({
-            id: nextProjectileId++,
-            x: boss.x,
-            y: boss.y + 20,
-            vx: boss.facing * 1.5,
-            vy: 4.8,
-            color: '#F97316',
-            radius: 8,
-            life: 80,
-          });
-        } else if (cfg.attackType === 'spikes_radial') {
-          soundFX.playSpinDashRelease();
-          for (let s = 0; s < 6; s++) {
-            const ang = (s / 6) * Math.PI * 2;
-            ctx.projectiles.push({
-              id: nextProjectileId++,
-              x: boss.x,
-              y: boss.y,
-              vx: Math.cos(ang) * 4.6,
-              vy: Math.sin(ang) * 4.6,
-              color: cfg.primaryColor || '#CBD5E1',
-              radius: 6,
-              life: 85,
-            });
-          }
-        } else if (cfg.attackType === 'laser_sweep') {
-          soundFX.playLaser();
-          ctx.projectiles.push({
-            id: nextProjectileId++,
-            x: boss.x,
-            y: boss.y + 16,
-            vx: boss.facing * 6.5,
-            vy: 1.2,
-            color: '#EC4899',
-            radius: 8,
-            life: 70,
-          });
-        } else if (cfg.attackType === 'rocket_claws') {
-          soundFX.playSpring(false);
-          ctx.projectiles.push({
-            id: nextProjectileId++,
-            kind: 'deathegg_claw',
-            facing: boss.facing,
-            x: boss.x + boss.facing * 24,
-            y: boss.y,
-            vx: boss.facing * 5.0,
-            vy: 0,
-            color: cfg.secondaryColor || '#FACC15',
-            radius: 12,
-            life: 100,
-          });
-        }
-      }
-
-      continue;
-    }
 
     if (boss.bossType === 'marble') {
       // UNIQUE MARBLE ZONE BOSS: Dr. Eggman's Magma Fireball Dropper!

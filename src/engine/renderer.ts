@@ -1,5 +1,4 @@
 import { CHARACTER_SPECS } from '../data/presets';
-import { DEFAULT_CUSTOM_BOSS } from '../data/bossPresets';
 import {
   ActiveBadnik,
   ActiveBoss,
@@ -9,10 +8,16 @@ import {
   LevelData,
   ParticleFX,
   PlayerEntity,
+  RuntimeGimmickState,
   ScatteredRing,
   TilesetConfig,
   TileType,
 } from '../types/engine';
+import { renderBackgroundLayers } from './backgroundRenderer';
+import {
+  drawCurvedTerrainPieces,
+  drawGimmicks,
+} from './curvedAndGimmickRenderer';
 import {
   buildTubeRoutePoints,
   findTubeExit,
@@ -267,305 +272,24 @@ export function renderViewport(
   globalTick: number,
   showEditorGrid: boolean = false,
   hazards: ActiveHazard[] = [],
-  isEditor: boolean = false
+  isEditor: boolean = false,
+  runtimeGimmicks?: RuntimeGimmickState[],
+  selectedObjectIds?: Set<string>
 ) {
   ctx.save();
   ctx.clearRect(0, 0, viewWidth, viewHeight);
 
-  // 1. Parallax Sky & Horizon
-  if (level.customBackground) {
-    const bg = level.customBackground;
-    const skyGrad = ctx.createLinearGradient(0, 0, 0, viewHeight);
-    skyGrad.addColorStop(0, bg.skyTop);
-    skyGrad.addColorStop(0.55, bg.skyMiddle);
-    skyGrad.addColorStop(1, bg.skyBottom);
-    ctx.fillStyle = skyGrad;
-    ctx.fillRect(0, 0, viewWidth, viewHeight);
-
-    // Stars / Cosmic Dust
-    if (bg.starsActive) {
-      ctx.fillStyle = '#FFFFFF';
-      for (let i = 0; i < 45; i++) {
-        const sx = (i * 73 - camCenterX * (bg.parallaxSpeedFar || 0.05)) % viewWidth;
-        const normSx = ((sx % viewWidth) + viewWidth) % viewWidth;
-        const sy = (i * 37) % (viewHeight * 0.65);
-        ctx.globalAlpha = 0.4 + 0.6 * Math.sin(globalTick * 0.05 + i);
-        ctx.fillRect(normSx, sy, i % 3 === 0 ? 2 : 1.2, i % 3 === 0 ? 2 : 1.2);
-      }
-      ctx.globalAlpha = 1.0;
-    }
-
-    // Grid Floor
-    if (bg.gridFloor) {
-      const horizonY = viewHeight * 0.58;
-      ctx.save();
-      const gridGrad = ctx.createLinearGradient(0, horizonY, 0, viewHeight);
-      gridGrad.addColorStop(0, '#1E0533');
-      gridGrad.addColorStop(1, '#3B0764');
-      ctx.fillStyle = gridGrad;
-      ctx.fillRect(0, horizonY, viewWidth, viewHeight - horizonY);
-      ctx.strokeStyle = '#EC4899';
-      ctx.lineWidth = 1;
-      for (let y = 1; y <= 8; y++) {
-        const py = horizonY + Math.pow(y / 8, 1.8) * (viewHeight - horizonY);
-        ctx.beginPath();
-        ctx.moveTo(0, py);
-        ctx.lineTo(viewWidth, py);
-        ctx.stroke();
-      }
-      const cx = viewWidth * 0.5;
-      const gridOffset = ((camCenterX * 0.3) % 40 + 40) % 40;
-      for (let x = -viewWidth; x <= viewWidth * 2; x += 40) {
-        ctx.beginPath();
-        ctx.moveTo(cx, horizonY);
-        ctx.lineTo(x - gridOffset, viewHeight);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    // Distant City / Mountains
-    if (bg.distantCity) {
-      ctx.save();
-      const farOffset = -((camCenterX * (bg.parallaxSpeedFar || 0.12)) % 240);
-      ctx.fillStyle = '#0F172A';
-      for (let bx = farOffset - 240; bx < viewWidth + 240; bx += 240) {
-        ctx.fillRect(bx + 10, viewHeight * 0.35, 40, viewHeight * 0.65);
-        ctx.fillRect(bx + 60, viewHeight * 0.45, 55, viewHeight * 0.55);
-        ctx.fillRect(bx + 125, viewHeight * 0.3, 35, viewHeight * 0.7);
-        ctx.fillRect(bx + 170, viewHeight * 0.5, 60, viewHeight * 0.5);
-        ctx.fillStyle = '#FACC15';
-        for (let wy = viewHeight * 0.4; wy < viewHeight * 0.65; wy += 14) {
-          ctx.fillRect(bx + 20, wy, 4, 4);
-          ctx.fillRect(bx + 30, wy, 4, 4);
-          ctx.fillRect(bx + 75, wy, 4, 4);
-        }
-        ctx.fillStyle = '#0F172A';
-      }
-      ctx.restore();
-    }
-
-    // Cloud Layers
-    if (bg.cloudLayers) {
-      ctx.save();
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
-      const cloudOffset = -((camCenterX * 0.15) % 280);
-      for (let cx = cloudOffset - 280; cx < viewWidth + 280; cx += 280) {
-        ctx.beginPath();
-        ctx.arc(cx + 40, viewHeight * 0.25, 24, 0, Math.PI * 2);
-        ctx.arc(cx + 70, viewHeight * 0.22, 34, 0, Math.PI * 2);
-        ctx.arc(cx + 105, viewHeight * 0.26, 26, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-    }
-
-    // Floating Embers
-    if (bg.floatingEmbers) {
-      ctx.fillStyle = '#F97316';
-      for (let e = 0; e < 18; e++) {
-        const ex = (((e * 89 - camCenterX * 0.2) % viewWidth) + viewWidth) % viewWidth;
-        const ey = viewHeight - ((e * 41 + globalTick * 0.8) % (viewHeight * 0.6));
-        ctx.globalAlpha = 0.5 + 0.5 * Math.sin(globalTick * 0.1 + e);
-        ctx.beginPath();
-        ctx.arc(ex, ey, 2.5, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.globalAlpha = 1.0;
-    }
-
-    // Water Reflection
-    if (bg.waterReflect) {
-      const waterY = viewHeight * 0.72;
-      ctx.save();
-      const waterGrad = ctx.createLinearGradient(0, waterY, 0, viewHeight);
-      waterGrad.addColorStop(0, 'rgba(6, 182, 212, 0.35)');
-      waterGrad.addColorStop(1, 'rgba(15, 23, 42, 0.85)');
-      ctx.fillStyle = waterGrad;
-      ctx.fillRect(0, waterY, viewWidth, viewHeight - waterY);
-      ctx.restore();
-    }
-  } else {
-    // Standard Zone Sky Gradient (Always covers full viewport)
-    const skyGrad = ctx.createLinearGradient(0, 0, 0, viewHeight);
-    skyGrad.addColorStop(0, tileset.palette.skyTop);
-    skyGrad.addColorStop(1, tileset.palette.skyBottom);
-    ctx.fillStyle = skyGrad;
-    ctx.fillRect(0, 0, viewWidth, viewHeight);
-
-    if (tileset.decorStyle === 'deathegg') {
-      // Sonic 2 Death Egg Zone Orbital Battle Station Background!
-      // 1. Deep Space Starfield & Planet Earth Horizon through Panoramic Viewport Window
-      ctx.fillStyle = '#02040A';
-      ctx.fillRect(0, 0, viewWidth, viewHeight);
-
-      const starParallax = -((camCenterX * 0.05) % 320);
-      for (let sx = starParallax - 320; sx < viewWidth + 320; sx += 160) {
-        ctx.fillStyle = '#E2E8F0';
-        ctx.fillRect(sx + 18, viewHeight * 0.16, 2, 2);
-        ctx.fillRect(sx + 74, viewHeight * 0.28, 3, 3);
-        ctx.fillRect(sx + 126, viewHeight * 0.19, 2, 2);
-        ctx.fillStyle = '#38BDF8';
-        ctx.fillRect(sx + 48, viewHeight * 0.36, 2, 2);
-        ctx.fillRect(sx + 142, viewHeight * 0.32, 2, 2);
-      }
-
-      // Glowing Blue Curvature of Planet Earth in Lower Viewport Window
-      const earthGrad = ctx.createLinearGradient(0, viewHeight * 0.42, 0, viewHeight * 0.72);
-      earthGrad.addColorStop(0, 'rgba(56, 189, 248, 0.0)');
-      earthGrad.addColorStop(0.45, 'rgba(14, 165, 233, 0.32)');
-      earthGrad.addColorStop(1, 'rgba(37, 99, 235, 0.58)');
-      ctx.fillStyle = earthGrad;
-      ctx.beginPath();
-      ctx.ellipse(viewWidth * 0.5, viewHeight * 0.92, viewWidth * 0.85, viewHeight * 0.48, 0, Math.PI, 0);
-      ctx.fill();
-
-      // 2. Metallic Orbital Bulkhead Frames & Red/Yellow Hazard Conduits
-      const bulkheadOffset = -((camCenterX * 0.22) % 240);
-      for (let bx = bulkheadOffset - 240; bx < viewWidth + 240; bx += 240) {
-        // Heavy Steel Vertical Support Struts framing the Space Window
-        ctx.fillStyle = '#1E293B';
-        ctx.fillRect(bx, 0, 38, viewHeight);
-        ctx.strokeStyle = '#475569';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(bx, 0, 38, viewHeight);
-
-        // Upper & Lower Bulkhead Girders
-        ctx.fillStyle = '#0F172A';
-        ctx.fillRect(bx, 0, 240, viewHeight * 0.14);
-        ctx.fillRect(bx, viewHeight * 0.68, 240, viewHeight * 0.32);
-
-        // Blinking Death Egg Telemetry Lights
-        ctx.fillStyle = globalTick % 24 < 12 ? '#EF4444' : '#22C55E';
-        ctx.fillRect(bx + 12, viewHeight * 0.25, 14, 6);
-        ctx.fillStyle = globalTick % 24 < 12 ? '#FACC15' : '#38BDF8';
-        ctx.fillRect(bx + 12, viewHeight * 0.35, 14, 6);
-        ctx.fillRect(bx + 12, viewHeight * 0.45, 14, 6);
-      }
-    } else if (tileset.decorStyle === 'chemical') {
-    const farOffset = -((camCenterX * 0.12) % 320);
-    for (let mx = farOffset - 320; mx < viewWidth + 320; mx += 320) {
-      ctx.fillStyle = '#0F172A';
-      ctx.fillRect(mx + 10, viewHeight * 0.25, 64, viewHeight * 0.75);
-      ctx.fillRect(mx + 90, viewHeight * 0.36, 88, viewHeight * 0.64);
-      ctx.fillRect(mx + 195, viewHeight * 0.2, 54, viewHeight * 0.8);
-      ctx.fillRect(mx + 260, viewHeight * 0.42, 48, viewHeight * 0.58);
-
-      ctx.strokeStyle = '#1E3A8A';
-      ctx.lineWidth = 6;
-      ctx.beginPath();
-      ctx.moveTo(mx, viewHeight * 0.7);
-      ctx.lineTo(mx + 320, viewHeight * 0.3);
-      ctx.stroke();
-
-      for (let py = Math.floor(viewHeight * 0.3); py < viewHeight * 0.86; py += 16) {
-        ctx.fillStyle = (py + globalTick) % 32 < 16 ? '#FACC15' : '#38BDF8';
-        ctx.fillRect(mx + 22, py, 12, 3);
-        ctx.fillRect(mx + 44, py, 12, 3);
-        ctx.fillStyle = '#FACC15';
-        ctx.fillRect(mx + 106, py + 4, 24, 3);
-        ctx.fillRect(mx + 142, py + 4, 20, 3);
-        ctx.fillStyle = '#EC4899';
-        ctx.fillRect(mx + 210, py, 16, 3);
-      }
-    }
-
-    const nearOffset = -((camCenterX * 0.28) % 240);
-    for (let hx = nearOffset - 240; hx < viewWidth + 240; hx += 240) {
-      ctx.fillStyle = '#172554';
-      ctx.fillRect(hx + 24, viewHeight * 0.45, 44, viewHeight * 0.55);
-      ctx.strokeStyle = '#2563EB';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(hx + 24, viewHeight * 0.45, 44, viewHeight * 0.55);
-
-      ctx.fillStyle = '#0284C7';
-      ctx.fillRect(hx + 110, viewHeight * 0.5, 22, viewHeight * 0.5);
-      ctx.fillStyle = '#38BDF8';
-      ctx.fillRect(hx + 116, viewHeight * 0.5, 6, viewHeight * 0.5);
-    }
-  } else if (tileset.decorStyle === 'chemicalplant') {
-    // Chemical Plant Zone: Blue chemical vats, glass pipes & steel gantries
-    const farOffset = -((camCenterX * 0.12) % 300);
-    for (let mx = farOffset - 300; mx < viewWidth + 300; mx += 300) {
-      // Distant steel vat silhouettes
-      ctx.fillStyle = '#1E3A8A';
-      ctx.fillRect(mx + 12, viewHeight * 0.3, 72, viewHeight * 0.7);
-      ctx.fillRect(mx + 130, viewHeight * 0.42, 96, viewHeight * 0.58);
-      ctx.fillRect(mx + 246, viewHeight * 0.24, 48, viewHeight * 0.76);
-      // Light-grey metal caps & yellow trim
-      ctx.fillStyle = '#94A3B8';
-      ctx.fillRect(mx + 8, viewHeight * 0.3, 80, 10);
-      ctx.fillRect(mx + 126, viewHeight * 0.42, 104, 8);
-      ctx.fillStyle = '#FACC15';
-      ctx.fillRect(mx + 12, viewHeight * 0.62, 72, 4);
-      ctx.fillRect(mx + 130, viewHeight * 0.72, 96, 4);
-    }
-    // Rising blue chemical pipes in the mid ground
-    const pipeOffset = -((camCenterX * 0.22) % 260);
-    for (let px = pipeOffset - 260; px < viewWidth + 260; px += 260) {
-      ctx.fillStyle = 'rgba(125, 211, 252, 0.35)';
-      ctx.fillRect(px + 40, viewHeight * 0.2, 14, viewHeight * 0.8);
-      ctx.fillRect(px + 160, viewHeight * 0.34, 18, viewHeight * 0.66);
-      ctx.fillStyle = 'rgba(224, 242, 254, 0.5)';
-      ctx.fillRect(px + 44, viewHeight * 0.2, 4, viewHeight * 0.8);
-      ctx.fillRect(px + 165, viewHeight * 0.34, 5, viewHeight * 0.66);
-    }
-  } else if (tileset.decorStyle === 'cave') {
-    // Mystic Caverns Zone: deep purple spooky cave with hanging rock formations
-    const farOffset = -((camCenterX * 0.1) % 300);
-    for (let mx = farOffset - 300; mx < viewWidth + 300; mx += 300) {
-      ctx.fillStyle = '#2E1065';
-      ctx.beginPath();
-      ctx.moveTo(mx, viewHeight * 0.45);
-      ctx.lineTo(mx + 40, viewHeight * 0.2);
-      ctx.lineTo(mx + 70, viewHeight * 0.46);
-      ctx.lineTo(mx + 120, viewHeight * 0.14);
-      ctx.lineTo(mx + 160, viewHeight * 0.44);
-      ctx.lineTo(mx + 220, viewHeight * 0.22);
-      ctx.lineTo(mx + 300, viewHeight * 0.5);
-      ctx.lineTo(mx + 300, 0);
-      ctx.lineTo(mx, 0);
-      ctx.closePath();
-      ctx.fill();
-    }
-    // Sparkling crystal veins & distant torches
-    const crystalOffset = -((camCenterX * 0.2) % 220);
-    for (let cx = crystalOffset - 220; cx < viewWidth + 220; cx += 220) {
-      ctx.fillStyle = globalTick % 40 < 20 ? '#22D3EE' : '#38BDF8';
-      ctx.fillRect(cx + 36, viewHeight * 0.52, 5, 5);
-      ctx.fillRect(cx + 96, viewHeight * 0.64, 4, 4);
-      ctx.fillRect(cx + 170, viewHeight * 0.48, 6, 6);
-      ctx.fillStyle = 'rgba(168, 85, 247, 0.4)';
-      ctx.beginPath();
-      ctx.arc(cx + 130, viewHeight * 0.7, 46, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  } else {
-    ctx.fillStyle = tileset.palette.mountainFar;
-    const farOffset = -((camCenterX * 0.12) % 320);
-    for (let mx = farOffset - 320; mx < viewWidth + 320; mx += 320) {
-      ctx.beginPath();
-      ctx.moveTo(mx, viewHeight);
-      ctx.lineTo(mx + 90, viewHeight * 0.42);
-      ctx.lineTo(mx + 180, viewHeight * 0.62);
-      ctx.lineTo(mx + 250, viewHeight * 0.36);
-      ctx.lineTo(mx + 320, viewHeight);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    ctx.fillStyle = tileset.palette.hillNear;
-    const nearOffset = -((camCenterX * 0.28) % 240);
-    for (let hx = nearOffset - 240; hx < viewWidth + 240; hx += 240) {
-      ctx.beginPath();
-      ctx.arc(hx + 120, viewHeight * 0.82, 110, Math.PI, 0);
-      ctx.lineTo(hx + 240, viewHeight);
-      ctx.lineTo(hx, viewHeight);
-      ctx.closePath();
-      ctx.fill();
-    }
-  }
-}
+  // 1. Multi-Layer Parallax Sky & Custom Environment
+  renderBackgroundLayers(
+    ctx,
+    viewWidth,
+    viewHeight,
+    camCenterX,
+    camCenterY,
+    level.customBackground,
+    tileset,
+    globalTick
+  );
 
   const camLeft = Math.floor(camCenterX - viewWidth / 2);
   const camTop = Math.floor(camCenterY - viewHeight / 2);
@@ -658,6 +382,11 @@ export function renderViewport(
     }
   }
 
+  // Background Curved Terrain Pieces
+  if (level.curvedTiles && level.curvedTiles.length > 0) {
+    drawCurvedTerrainPieces(ctx, level.curvedTiles, tileset, 'bg', isEditor, selectedObjectIds);
+  }
+
   // Render Chemical Plant Travel Tubes (permanent glass pipeline network in the stage)
   drawChemicalTravelTubes(ctx, workingGrid, level, globalTick);
 
@@ -685,6 +414,17 @@ export function renderViewport(
         anyBossAlive
       );
     }
+  }
+
+  // 3B. Foreground Curved Terrain Pieces (Circles, Quarter-Pipes, Loops, Custom Arcs)
+  if (level.curvedTiles && level.curvedTiles.length > 0) {
+    drawCurvedTerrainPieces(ctx, level.curvedTiles, tileset, 'fg', isEditor, selectedObjectIds);
+  }
+
+  // 3C. Solid/Mechanical Classic Sonic Gimmicks (Behind Player)
+  const gimmickList = runtimeGimmicks || level.gimmicks;
+  if (gimmickList && gimmickList.length > 0) {
+    drawGimmicks(ctx, gimmickList, globalTick, isEditor, selectedObjectIds, 'behind_player');
   }
 
   if (showEditorGrid) {
@@ -902,6 +642,12 @@ export function renderViewport(
       }
     }
     drawPlayerSprite(ctx, pl, globalTick);
+  }
+
+  // 6B. Translucent Water Zones rendered over Players/Entities for authentic underwater tinting!
+  const waterList = runtimeGimmicks || level.gimmicks;
+  if (waterList && waterList.length > 0) {
+    drawGimmicks(ctx, waterList, globalTick, isEditor, selectedObjectIds, 'front_water');
   }
 
   // 7. Render Particles & Score Popups
@@ -1754,11 +1500,11 @@ function drawTile(
     }
 
     case TileType.LOOP_HEAD: {
-      // REDONE 360° LOOP-DE-LOOP: Authentic 16-Bit 3D Faceted Checkerboard Loop Structure + Entry/Exit Foundations!
+      // REDONE 360° LOOP-DE-LOOP: Authentic 16-Bit 3D Faceted Checkerboard Loop Structure aligned 1:1 with physical track!
       const cx = wx + 96;
-      const cy = wy + 96;
-      const outerR = 94;
-      const innerR = 68;
+      const cy = wy + 112;
+      const outerR = 96;
+      const innerR = 80;
       ctx.save();
 
       // 1. Left & Right Ground Support Foundations so the Loop sits solidly on the terrain!
@@ -1768,17 +1514,17 @@ function drawTile(
       const trackMain = isTech ? '#FACC15' : pal.surfaceTop;
       const trackHi = isTech ? '#38BDF8' : pal.surfaceHighlight;
 
-      // Left & Right Support Pillars (wy + 128 .. wy + 192)
+      // Left & Right Support Pillars (wy + 132 .. wy + 192)
       ctx.fillStyle = baseSecondary;
-      ctx.fillRect(wx + 4, wy + 132, 54, 60);
-      ctx.fillRect(wx + 134, wy + 132, 54, 60);
+      ctx.fillRect(wx + 2, wy + 132, 48, 60);
+      ctx.fillRect(wx + 142, wy + 132, 48, 60);
 
       for (let py = wy + 136; py < wy + 190; py += 12) {
-        for (let px = 0; px < 48; px += 12) {
+        for (let px = 0; px < 42; px += 12) {
           const isEven = ((px / 12) + ((py - wy) / 12)) % 2 === 0;
           ctx.fillStyle = isEven ? basePrimary : baseSecondary;
-          ctx.fillRect(wx + 7 + px, py, 11, 11);
-          ctx.fillRect(wx + 137 + px, py, 11, 11);
+          ctx.fillRect(wx + 5 + px, py, 11, 11);
+          ctx.fillRect(wx + 145 + px, py, 11, 11);
         }
       }
 
@@ -1788,55 +1534,53 @@ function drawTile(
         const a0 = (i / segments) * Math.PI * 2;
         const a1 = ((i + 1) / segments) * Math.PI * 2;
 
-        // Outer structural ring wedge
         ctx.fillStyle = i % 2 === 0 ? basePrimary : baseSecondary;
         ctx.beginPath();
         ctx.arc(cx, cy, outerR, a0, a1);
-        ctx.arc(cx, cy, innerR + 6, a1, a0, true);
+        ctx.arc(cx, cy, innerR + 4, a1, a0, true);
         ctx.closePath();
         ctx.fill();
 
-        // Inner offset checkerboard ring for authentic Sonic 3D depth!
         ctx.fillStyle = i % 2 === 0 ? baseSecondary : basePrimary;
         ctx.beginPath();
-        ctx.arc(cx, cy, outerR - 12, a0, a1);
-        ctx.arc(cx, cy, innerR + 4, a1, a0, true);
+        ctx.arc(cx, cy, outerR - 8, a0, a1);
+        ctx.arc(cx, cy, innerR + 2, a1, a0, true);
         ctx.closePath();
         ctx.fill();
       }
 
-      // Outer & Inner Bevel Outlines
-      ctx.lineWidth = 3;
+      // Outer Bevel Outline
+      ctx.lineWidth = 2.5;
       ctx.strokeStyle = isTech ? '#475569' : '#090D16';
       ctx.beginPath();
       ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
       ctx.stroke();
 
-      // 3. Running Surface Track around the Inside of the Loop + Entry/Exit Ramps!
-      ctx.lineWidth = 7;
+      // 3. Running Surface Track strictly inset along innerR = 80 (bottom tangent sits flush at wy + 192!)
+      ctx.lineWidth = 6;
       ctx.strokeStyle = trackMain;
       ctx.beginPath();
       ctx.arc(cx, cy, innerR + 3, 0, Math.PI * 2);
       ctx.stroke();
 
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = 2;
       ctx.strokeStyle = trackHi;
       ctx.beginPath();
-      ctx.arc(cx, cy, innerR, 0, Math.PI * 2);
+      ctx.arc(cx, cy, innerR + 1, 0, Math.PI * 2);
       ctx.stroke();
 
-      // Bottom Entry / Exit Runway Caps & Animated Directional Gate Chevrons
+      // Bottom Entry / Exit Runway Caps flush with wy + 192
       ctx.fillStyle = trackMain;
-      ctx.fillRect(wx, wy + 184, 66, 8);
-      ctx.fillRect(wx + 126, wy + 184, 66, 8);
+      ctx.fillRect(wx, wy + 186, 56, 6);
+      ctx.fillRect(wx + 136, wy + 186, 56, 6);
       ctx.fillStyle = trackHi;
-      ctx.fillRect(wx, wy + 183, 66, 3);
-      ctx.fillRect(wx + 126, wy + 183, 66, 3);
+      ctx.fillRect(wx, wy + 185, 56, 2.5);
+      ctx.fillRect(wx + 136, wy + 185, 56, 2.5);
 
-      // Apex Star Emblem at Top of Loop & Dual Gate Indicators at Bottom
+      // Apex Star Emblem at Top of Loop
       ctx.fillStyle = tick % 16 < 8 ? '#FACC15' : '#38BDF8';
       ctx.beginPath();
-      ctx.arc(cx, cy - innerR - 14, 5, 0, Math.PI * 2);
+      ctx.arc(cx, cy - innerR - 10, 4.5, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.restore();
@@ -2271,37 +2015,6 @@ function drawTile(
       break;
     }
 
-    case TileType.BOSS_CUSTOM: {
-      if (showSpawnMarkers) {
-        drawCustomDesignedBoss(
-          ctx,
-          {
-            id: 'preview_custom_boss',
-            bossType: 'custom',
-            customConfig: DEFAULT_CUSTOM_BOSS,
-            x: wx + 16,
-            y: wy + 16,
-            startX: wx + 16,
-            startY: wy + 16,
-            arenaLeft: wx - 264,
-            arenaRight: wx + 296,
-            engaged: false,
-            vx: 0,
-            vy: 0,
-            facing: -1,
-            hp: 12,
-            maxHp: 12,
-            invulnTimer: 0,
-            ballSwingAngle: 0.4,
-            attackTimer: tick,
-            alive: true,
-          },
-          tick
-        );
-      }
-      break;
-    }
-
     default:
       break;
   }
@@ -2325,331 +2038,6 @@ function drawRing(ctx: CanvasRenderingContext2D, x: number, y: number, tick: num
   ctx.restore();
 }
 
-function drawBumperAttached(
-  ctx: CanvasRenderingContext2D,
-  bx: number,
-  by: number,
-  glow: string,
-  pulse: number
-) {
-  ctx.save();
-  ctx.translate(bx, by);
-  ctx.scale(pulse, pulse);
-
-  ctx.fillStyle = '#DC2626';
-  ctx.beginPath();
-  ctx.arc(0, 0, 9, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.strokeStyle = '#E2E8F0';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-
-  ctx.fillStyle = glow || '#FACC15';
-  ctx.beginPath();
-  ctx.arc(0, 0, 4, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.restore();
-}
-
-function drawSpikesAttached(
-  ctx: CanvasRenderingContext2D,
-  sx: number,
-  sy: number,
-  dir: 'up' | 'down' | 'left' | 'right'
-) {
-  ctx.save();
-  ctx.translate(sx, sy);
-  ctx.fillStyle = '#CBD5E1';
-  ctx.strokeStyle = '#0F172A';
-  ctx.lineWidth = 1;
-
-  const len = 11;
-  const half = 4;
-
-  for (let i = -1; i <= 1; i++) {
-    ctx.beginPath();
-    if (dir === 'up') {
-      ctx.moveTo(i * 9 - half, 0);
-      ctx.lineTo(i * 9, -len);
-      ctx.lineTo(i * 9 + half, 0);
-    } else if (dir === 'down') {
-      ctx.moveTo(i * 9 - half, 0);
-      ctx.lineTo(i * 9, len);
-      ctx.lineTo(i * 9 + half, 0);
-    } else if (dir === 'left') {
-      ctx.moveTo(0, i * 9 - half);
-      ctx.lineTo(-len, i * 9);
-      ctx.lineTo(0, i * 9 + half);
-    } else {
-      ctx.moveTo(0, i * 9 - half);
-      ctx.lineTo(len, i * 9);
-      ctx.lineTo(0, i * 9 + half);
-    }
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-  }
-
-  ctx.restore();
-}
-
-function drawCustomDesignedBoss(
-  ctx: CanvasRenderingContext2D,
-  boss: ActiveBoss,
-  tick: number
-) {
-  const cfg = boss.customConfig!;
-  const scale = cfg.scale || 1.0;
-
-  // 1. Floating Boss Arena Health Bar & Name HUD
-  if (boss.engaged && boss.alive) {
-    ctx.save();
-    const hudW = 140;
-    const hudH = 18;
-    const hudX = Math.round(boss.x - hudW / 2);
-    const hudY = Math.round(boss.y - 42 * scale - 26);
-
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-    ctx.fillRect(hudX, hudY, hudW, hudH);
-    ctx.strokeStyle = '#334155';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(hudX, hudY, hudW, hudH);
-
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = 'bold 9px sans-serif';
-    ctx.fillText(cfg.name.toUpperCase(), hudX + 6, hudY + 12);
-
-    // Segmented pips
-    const maxPips = Math.min(20, cfg.hp);
-    const currentPips = Math.round((boss.hp / cfg.hp) * maxPips);
-    const pipStartX = hudX + hudW - 6 - maxPips * 4;
-    for (let p = 0; p < maxPips; p++) {
-      ctx.fillStyle = p < currentPips ? '#EF4444' : '#475569';
-      ctx.fillRect(pipStartX + p * 4, hudY + 4, 3, 10);
-    }
-    ctx.restore();
-  }
-
-  // 2. Boss Body
-  ctx.save();
-  ctx.translate(boss.x, boss.y);
-  ctx.scale(boss.facing * scale, scale);
-
-  if (boss.invulnTimer > 0 && boss.invulnTimer % 4 < 2) {
-    ctx.globalAlpha = 0.5;
-  }
-
-  // Draw Texture Silhouette
-  if (cfg.texturePreset === 'silversonic') {
-    // Silver Sonic
-    ctx.fillStyle = cfg.primaryColor || '#CBD5E1';
-    ctx.beginPath();
-    ctx.arc(0, -6, 20, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#334155';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    // Visor
-    ctx.fillStyle = cfg.glowColor || '#EF4444';
-    ctx.fillRect(-6, -10, 16, 6);
-
-    // Spines
-    ctx.fillStyle = cfg.secondaryColor || '#64748B';
-    ctx.beginPath();
-    ctx.moveTo(-16, -14);
-    ctx.lineTo(-30, -20);
-    ctx.lineTo(-14, -4);
-    ctx.closePath();
-    ctx.fill();
-  } else if (cfg.texturePreset === 'deathegg') {
-    // Death Egg Robot
-    ctx.fillStyle = cfg.primaryColor || '#EAB308';
-    ctx.fillRect(-28, -26, 56, 44);
-    ctx.strokeStyle = '#0F172A';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(-28, -26, 56, 44);
-
-    // Dome
-    ctx.fillStyle = 'rgba(56, 189, 248, 0.45)';
-    ctx.beginPath();
-    ctx.arc(0, -32, 14, Math.PI, 0);
-    ctx.fill();
-    ctx.strokeStyle = '#38BDF8';
-    ctx.stroke();
-
-    // Reactor Core
-    ctx.fillStyle = cfg.glowColor || '#38BDF8';
-    ctx.beginPath();
-    ctx.arc(0, -4, 8, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (cfg.texturePreset === 'egg_drill') {
-    // Egg Drill
-    ctx.fillStyle = cfg.primaryColor || '#7E22CE';
-    ctx.beginPath();
-    ctx.arc(0, -6, 22, 0, Math.PI);
-    ctx.fill();
-
-    // Spinning Drill
-    ctx.fillStyle = cfg.secondaryColor || '#EAB308';
-    ctx.beginPath();
-    ctx.moveTo(18, -12);
-    ctx.lineTo(44, -6);
-    ctx.lineTo(18, 0);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.fillStyle = cfg.glowColor || '#F97316';
-    ctx.fillRect(-18, -14, 36, 6);
-  } else if (cfg.texturePreset === 'egg_chemical') {
-    // Chemical Slime Mech
-    ctx.fillStyle = cfg.primaryColor || '#0284C7';
-    ctx.fillRect(-22, -18, 44, 32);
-    ctx.strokeStyle = '#0F172A';
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(-22, -18, 44, 32);
-
-    // Bubbling Slime Chamber
-    ctx.fillStyle = cfg.secondaryColor || '#0D9488';
-    ctx.beginPath();
-    ctx.arc(0, -2, 14, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Slime Core Glow
-    ctx.fillStyle = cfg.glowColor || '#A855F7';
-    ctx.beginPath();
-    ctx.arc(0, -2, 7, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Caution Hatch
-    ctx.fillStyle = cfg.trimColor || '#FACC15';
-    ctx.fillRect(-18, 10, 36, 4);
-  } else if (cfg.texturePreset === 'shadow_metal') {
-    // Shadow Metal
-    ctx.fillStyle = cfg.primaryColor || '#0F172A';
-    ctx.beginPath();
-    ctx.arc(0, -6, 20, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = cfg.secondaryColor || '#9333EA';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    ctx.fillStyle = cfg.glowColor || '#F43F5E';
-    ctx.fillRect(-6, -10, 16, 6);
-
-    ctx.fillStyle = cfg.secondaryColor || '#9333EA';
-    ctx.beginPath();
-    ctx.moveTo(-16, -14);
-    ctx.lineTo(-30, -20);
-    ctx.lineTo(-14, -4);
-    ctx.closePath();
-    ctx.fill();
-  } else if (cfg.texturePreset === 'golden_mecha') {
-    // Golden Mecha
-    ctx.fillStyle = cfg.primaryColor || '#FACC15';
-    ctx.beginPath();
-    ctx.arc(0, 0, 24, 0, Math.PI);
-    ctx.fill();
-
-    ctx.fillStyle = cfg.secondaryColor || '#F59E0B';
-    ctx.fillRect(-24, -4, 48, 8);
-
-    ctx.fillStyle = '#FFFFFF';
-    ctx.beginPath();
-    ctx.arc(0, -8, 16, Math.PI, 0);
-    ctx.fill();
-  } else {
-    // Eggmobile Classic / Custom
-    ctx.fillStyle = cfg.primaryColor || '#DC2626';
-    ctx.beginPath();
-    ctx.arc(0, 0, 24, 0, Math.PI);
-    ctx.fill();
-
-    ctx.fillStyle = cfg.secondaryColor || '#FACC15';
-    ctx.fillRect(-24, -4, 48, 8);
-
-    ctx.fillStyle = cfg.trimColor || '#F8FAFC';
-    for (let x = -20; x <= 16; x += 8) {
-      ctx.fillRect(x, -3, 4, 6);
-    }
-
-    ctx.fillStyle = 'rgba(56, 189, 248, 0.5)';
-    ctx.beginPath();
-    ctx.arc(0, -8, 16, Math.PI, 0);
-    ctx.fill();
-  }
-
-  // Custom Pixel Matrix Insignia Badge
-  if (cfg.customPixels && cfg.customPixels.length === 16) {
-    const pxSize = 1.1;
-    const startPxX = -8 * pxSize;
-    const startPxY = -2 * pxSize;
-    for (let r = 0; r < 16; r++) {
-      for (let c = 0; c < 16; c++) {
-        const col = cfg.customPixels[r][c];
-        if (col && col !== '#00000000') {
-          ctx.fillStyle = col;
-          ctx.fillRect(startPxX + c * pxSize, startPxY + r * pxSize, pxSize, pxSize);
-        }
-      }
-    }
-  }
-
-  // Draw Attached Bumpers
-  const attach = cfg.attachments;
-  const bumperPulse = 0.9 + 0.15 * Math.sin(tick * 0.2);
-  if (attach.bumpersLeft) {
-    drawBumperAttached(ctx, -30, -2, cfg.glowColor, bumperPulse);
-  }
-  if (attach.bumpersRight) {
-    drawBumperAttached(ctx, 30, -2, cfg.glowColor, bumperPulse);
-  }
-  if (attach.bumpersTop) {
-    drawBumperAttached(ctx, 0, -28, cfg.glowColor, bumperPulse);
-  }
-  if (attach.bumpersBottom) {
-    drawBumperAttached(ctx, 0, 24, cfg.glowColor, bumperPulse);
-  }
-
-  // Draw Attached Spikes
-  if (attach.spikesFront) {
-    drawSpikesAttached(ctx, 24, -2, 'right');
-  }
-  if (attach.spikesTop) {
-    drawSpikesAttached(ctx, 0, -26, 'up');
-  }
-  if (attach.spikesBottom) {
-    drawSpikesAttached(ctx, 0, 22, 'down');
-  }
-  if (attach.spikesRear) {
-    drawSpikesAttached(ctx, -24, -2, 'left');
-  }
-
-  // Wrecking Ball (if weapon)
-  if (cfg.attackType === 'wrecking_ball') {
-    const ballX = Math.sin(boss.ballSwingAngle) * 58;
-    const ballY = Math.cos(boss.ballSwingAngle) * 58;
-    ctx.strokeStyle = '#94A3B8';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(0, 10);
-    ctx.lineTo(ballX, ballY);
-    ctx.stroke();
-
-    ctx.fillStyle = '#475569';
-    ctx.beginPath();
-    ctx.arc(ballX, ballY, 18, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#FACC15';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-  }
-
-  ctx.restore();
-}
-
 function drawEggmanBoss(
   ctx: CanvasRenderingContext2D,
   boss: ActiveBoss,
@@ -2657,12 +2045,6 @@ function drawEggmanBoss(
   customTextures?: Record<string, HTMLCanvasElement>
 ) {
   ctx.save();
-
-  if (boss.customConfig) {
-    drawCustomDesignedBoss(ctx, boss, tick);
-    ctx.restore();
-    return;
-  }
 
   // ==========================================================================
   // NEW MECHA BOSS 1: HYDRAULIC SLIME-CRUSHER & SIPHON MECH (Chemical Plant)
@@ -3814,58 +3196,179 @@ function drawBadnik(ctx: CanvasRenderingContext2D, b: ActiveBadnik, tick: number
   ctx.scale(b.facing, 1);
 
   if (b.type === TileType.BADNIK_MOTOBUG) {
-    if (b.isCharging) {
-      ctx.fillStyle = tick % 4 < 2 ? '#F97316' : '#FACC15';
+    // Classic Green Hill Motobug Badnik with animated exhaust & spoked wheel!
+    const bob = Math.sin(tick * 0.35) * 0.9;
+    // Exhaust pipe & puff
+    ctx.fillStyle = '#94A3B8';
+    ctx.fillRect(-13, -1 + bob, 6, 4);
+    if (b.isCharging || tick % 8 < 4) {
+      ctx.fillStyle = b.isCharging ? (tick % 4 < 2 ? '#F97316' : '#FACC15') : '#E2E8F0';
       ctx.beginPath();
-      ctx.moveTo(-10, 4);
-      ctx.lineTo(-20, 1);
-      ctx.lineTo(-10, 8);
-      ctx.closePath();
+      ctx.arc(-16 - (tick % 4), 1 + bob, b.isCharging ? 4.5 : 2.5, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.fillStyle = '#1E293B';
+    // Checkered / spoked wheel
+    ctx.fillStyle = '#0F172A';
     ctx.beginPath();
-    ctx.arc(0, 6, 7, 0, Math.PI * 2);
+    ctx.arc(-1, 7, 7, 0, Math.PI * 2);
     ctx.fill();
+    ctx.strokeStyle = '#94A3B8';
+    ctx.lineWidth = 1.5;
+    const spoke = tick * 0.35;
+    ctx.beginPath();
+    ctx.moveTo(-1 + Math.cos(spoke) * 5, 7 + Math.sin(spoke) * 5);
+    ctx.lineTo(-1 - Math.cos(spoke) * 5, 7 - Math.sin(spoke) * 5);
+    ctx.stroke();
+    ctx.fillStyle = '#CBD5E1';
+    ctx.beginPath();
+    ctx.arc(-1, 7, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Lower chassis & front pincers
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(-10, 2 + bob, 20, 4);
+    ctx.fillStyle = '#E2E8F0';
+    ctx.fillRect(8, 3 + bob, 6, 2);
+
+    // Armored ladybug red carapace with spots & shine
     ctx.fillStyle = b.isCharging ? '#EF4444' : '#DC2626';
     ctx.beginPath();
-    ctx.arc(0, 2, 11, Math.PI, 0);
+    ctx.arc(0, 2 + bob, 12, Math.PI, 0);
     ctx.fill();
-    ctx.fillStyle = '#0F172A';
-    ctx.fillRect(-3, -6, 5, 5);
+    ctx.strokeStyle = '#090D16';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = '#1E293B';
+    ctx.beginPath();
+    ctx.arc(-4, -5 + bob, 2.5, 0, Math.PI * 2);
+    ctx.arc(1, -7 + bob, 2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Head, antenna & glaring eye
+    ctx.fillStyle = '#1E293B';
+    ctx.beginPath();
+    ctx.arc(8, 0 + bob, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#FACC15';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(8, -4 + bob);
+    ctx.lineTo(12, -10 + bob);
+    ctx.stroke();
     ctx.fillStyle = '#FACC15';
-    ctx.fillRect(5, -3, 4, 4);
+    ctx.fillRect(8, -2 + bob, 4, 3);
+    ctx.fillStyle = '#090D16';
+    ctx.fillRect(10, -2 + bob, 2, 2);
   } else if (b.type === TileType.BADNIK_BUZZ) {
-    ctx.fillStyle = '#2563EB';
-    ctx.fillRect(-10, -4, 18, 8);
+    // Classic Buzz Bomber Wasp Badnik with segmented abdomen, wings & stinger!
+    const hover = Math.sin(tick * 0.28) * 1.5;
+    // Rapid fluttering translucent wings
+    ctx.save();
+    ctx.fillStyle = 'rgba(224, 242, 254, 0.85)';
+    const wingTilt = Math.sin(tick * 1.4) * 0.45;
+    ctx.translate(-2, -6 + hover);
+    ctx.rotate(wingTilt);
+    ctx.beginPath();
+    ctx.ellipse(-4, -4, 8, 3.5, -0.3, 0, Math.PI * 2);
+    ctx.ellipse(2, -4, 6, 3, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Striped Wasp Abdomen & Stinger
+    ctx.fillStyle = '#1E293B';
+    ctx.beginPath();
+    ctx.ellipse(-8, 4 + hover, 7, 5, -0.35, 0, Math.PI * 2);
+    ctx.fill();
     ctx.fillStyle = '#FACC15';
-    ctx.fillRect(-4, 0, 12, 6);
-    if (b.attackCooldown > 55) {
-      ctx.fillStyle = '#EF4444';
+    ctx.fillRect(-11, 2 + hover, 6, 4);
+    ctx.fillStyle = '#CBD5E1';
+    ctx.beginPath();
+    ctx.moveTo(-14, 6 + hover);
+    ctx.lineTo(-19, 9 + hover);
+    ctx.lineTo(-12, 8 + hover);
+    ctx.closePath();
+    ctx.fill();
+
+    // Cobalt Armored Thorax & Cockpit Windshield
+    ctx.fillStyle = '#2563EB';
+    ctx.beginPath();
+    ctx.ellipse(2, 0 + hover, 10, 6.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#090D16';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    ctx.fillStyle = '#38BDF8';
+    ctx.fillRect(0, -4 + hover, 6, 3);
+
+    // Blaster Jaw & Eyes
+    ctx.fillStyle = '#0F172A';
+    ctx.beginPath();
+    ctx.arc(10, -1 + hover, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#EF4444';
+    ctx.fillRect(10, -3 + hover, 3, 3);
+    if (b.attackCooldown > 50) {
+      ctx.fillStyle = tick % 4 < 2 ? '#EF4444' : '#FACC15';
       ctx.beginPath();
-      ctx.arc(8, 8, 4, 0, Math.PI * 2);
+      ctx.arc(8, 8 + hover, 4, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
-    const wingY = tick % 4 < 2 ? -12 : -7;
-    ctx.fillRect(-4, wingY, 10, 6);
   } else if (b.type === TileType.BADNIK_CRAB) {
-    const clawOffset = b.isCharging ? -4 : 0;
-    ctx.fillStyle = '#EF4444';
-    ctx.fillRect(-12, -6, 24, 12);
-    ctx.fillRect(-16, -12 + clawOffset, 6, 8);
-    ctx.fillRect(10, -12 + clawOffset, 6, 8);
+    // Classic Green Hill Crabmeat Badnik with articulated walking legs & snapping claws!
+    const step = Math.sin(tick * 0.25) * 3;
+    const clawLift = b.isCharging ? -5 : Math.sin(tick * 0.15) * 2;
+    // 4 Articulated Steel Legs
+    ctx.strokeStyle = '#94A3B8';
+    ctx.lineWidth = 2.5;
+    [-9, -4, 4, 9].forEach((lx, idx) => {
+      ctx.beginPath();
+      ctx.moveTo(lx, 5);
+      ctx.lineTo(lx + (idx < 2 ? -4 : 4), 12 + (idx % 2 === 0 ? step : -step));
+      ctx.stroke();
+    });
+
+    // Armored Crimson Shell
+    ctx.fillStyle = '#DC2626';
+    ctx.beginPath();
+    ctx.roundRect(-13, -7, 26, 13, 5);
+    ctx.fill();
+    ctx.strokeStyle = '#090D16';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = '#FACC15';
+    ctx.fillRect(-10, 1, 20, 3);
+
+    // Pincer Arms & Claws
+    [-1, 1].forEach((side) => {
+      const cx = side * 15;
+      const cy = -9 + clawLift;
+      ctx.strokeStyle = '#CBD5E1';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(side * 10, -3);
+      ctx.lineTo(cx, cy + 4);
+      ctx.stroke();
+      ctx.fillStyle = b.isCharging ? '#FACC15' : '#EF4444';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#090D16';
+      ctx.fillRect(cx - 1, cy - 5, 2, 4);
+    });
+
+    // Eye Stalks
     ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(-6, -10, 4, 5);
-    ctx.fillRect(2, -10, 4, 5);
+    ctx.fillRect(-6, -11, 5, 5);
+    ctx.fillRect(1, -11, 5, 5);
+    ctx.fillStyle = '#090D16';
+    ctx.fillRect(-4, -9, 2, 3);
+    ctx.fillRect(3, -9, 2, 3);
   } else if (b.type === TileType.BADNIK_CHOPPER) {
-    // Retextured Emerald Mountains Act 2 Exclusive: 16-Bit Chopper Piranha Badnik!
     ctx.save();
-    // Tilt vertically based on leap velocity (leaping up vs diving down)
     const pitch = b.vy < -0.5 ? -Math.PI * 0.42 : b.vy > 0.5 ? Math.PI * 0.38 : -Math.PI * 0.18;
     ctx.rotate(pitch);
-
-    // Forked Aqua-Cyan Tail Fin
     ctx.fillStyle = '#06B6D4';
     ctx.beginPath();
     ctx.moveTo(-10, 0);
@@ -3875,7 +3378,6 @@ function drawBadnik(ctx: CanvasRenderingContext2D, b: ActiveBadnik, tick: number
     ctx.closePath();
     ctx.fill();
 
-    // Spiky Dorsal Fin (Top)
     ctx.fillStyle = '#22D3EE';
     ctx.beginPath();
     ctx.moveTo(-6, -9);
@@ -3884,117 +3386,128 @@ function drawBadnik(ctx: CanvasRenderingContext2D, b: ActiveBadnik, tick: number
     ctx.closePath();
     ctx.fill();
 
-    // Armored Vermilion/Crimson Piranha Body
     ctx.fillStyle = '#DC2626';
     ctx.beginPath();
     ctx.ellipse(0, 0, 13, 10, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Orange Scale Plate Highlights
     ctx.fillStyle = '#F97316';
     ctx.beginPath();
     ctx.ellipse(-1, -2, 9, 6, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Metallic Chrome Belly Plate
     ctx.fillStyle = '#E2E8F0';
     ctx.beginPath();
     ctx.ellipse(1, 5, 9, 4, 0, 0, Math.PI);
     ctx.fill();
 
-    // Articulated Steel Lower Jaw + Snapping Saw-Teeth
     const jawOpen = b.vy <= 0 && tick % 10 < 6 ? 4 : 1;
     ctx.fillStyle = '#94A3B8';
     ctx.fillRect(2, 2 + jawOpen, 11, 4);
-
-    // Razor-Sharp White Piranha Fangs
     ctx.fillStyle = '#FFFFFF';
     for (let tx = 3; tx <= 11; tx += 3) {
       ctx.fillRect(tx, -1, 2, 3);
       ctx.fillRect(tx, 1 + jawOpen, 2, 2);
     }
 
-    // Aqua Side Pectoral Fin
-    ctx.fillStyle = '#0891B2';
-    ctx.beginPath();
-    ctx.moveTo(-2, 2);
-    ctx.lineTo(-8, 8);
-    ctx.lineTo(1, 6);
-    ctx.closePath();
-    ctx.fill();
-
-    // Fierce Yellow Optic Sensor Eye & Black Pupil
     ctx.fillStyle = '#FACC15';
     ctx.beginPath();
     ctx.arc(6, -4, 3.5, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = '#090D16';
     ctx.fillRect(7, -5, 2, 2);
-
-    // Water Droplet Splashes when leaping!
-    if (tick % 6 < 3) {
-      ctx.fillStyle = '#7DD3FC';
-      ctx.fillRect(-16, -12, 2, 2);
-      ctx.fillRect(14, -8, 2, 2);
-    }
     ctx.restore();
   } else if (b.type === TileType.BADNIK_CATERKILLER) {
-    // Marble Zone 1: Undulating Spiked Caterkiller (Damages like spikes if jumped on!)
     for (let seg = 3; seg >= 0; seg--) {
       const sx = -seg * 7 + 8;
       const sy = Math.sin(tick * 0.25 + seg) * 3;
       ctx.fillStyle = seg === 0 ? '#EC4899' : '#A855F7';
       ctx.beginPath();
-      ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+      ctx.arc(sx, sy, 6.5, 0, Math.PI * 2);
       ctx.fill();
+      ctx.strokeStyle = '#090D16';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.fillStyle = '#FACC15';
+      ctx.fillRect(sx - 2, sy + 2, 4, 2);
       if (seg > 0) {
-        // Prominent metallic dorsal spikes on top of body segments
         ctx.fillStyle = '#F8FAFC';
         ctx.beginPath();
         ctx.moveTo(sx - 2.5, sy - 5);
-        ctx.lineTo(sx, sy - 12);
+        ctx.lineTo(sx, sy - 13);
         ctx.lineTo(sx + 2.5, sy - 5);
         ctx.closePath();
         ctx.fill();
       }
     }
     ctx.fillStyle = '#FEF08A';
-    ctx.fillRect(9, -4, 3, 3);
+    ctx.fillRect(9, -4, 3.5, 3.5);
+    ctx.fillStyle = '#EF4444';
+    ctx.fillRect(11, -3, 1.5, 2);
   } else if (b.type === TileType.BADNIK_BATBRAIN) {
-    // Marble Zone 2: Swooping Cavern Batbrain
-    const flap = Math.sin(tick * 0.45) * 7;
-    ctx.fillStyle = '#6366F1';
+    // Marble / Cavern Batbrain with ribbed cyber-wings, ears & glowing fangs!
+    const flap = Math.sin(tick * 0.45) * 8;
+    ctx.fillStyle = '#4338CA';
     ctx.beginPath();
     ctx.moveTo(0, 0);
-    ctx.lineTo(-15, -6 + flap);
-    ctx.lineTo(-8, 6);
+    ctx.lineTo(-16, -7 + flap);
+    ctx.lineTo(-12, 2 + flap * 0.4);
+    ctx.lineTo(-7, 6);
     ctx.moveTo(0, 0);
-    ctx.lineTo(15, -6 + flap);
-    ctx.lineTo(8, 6);
+    ctx.lineTo(16, -7 + flap);
+    ctx.lineTo(12, 2 + flap * 0.4);
+    ctx.lineTo(7, 6);
     ctx.fill();
+    ctx.strokeStyle = '#818CF8';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    // Ears
     ctx.fillStyle = '#312E81';
     ctx.beginPath();
-    ctx.arc(0, 0, 7, 0, Math.PI * 2);
+    ctx.moveTo(-6, -4);
+    ctx.lineTo(-4, -12);
+    ctx.lineTo(-1, -6);
+    ctx.moveTo(6, -4);
+    ctx.lineTo(4, -12);
+    ctx.lineTo(1, -6);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(0, 0, 7.5, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = '#F43F5E';
-    ctx.fillRect(1, -3, 4, 3);
+    ctx.fillRect(1, -3, 3, 3);
+    ctx.fillRect(-4, -3, 3, 3);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(1, 3, 2, 3);
+    ctx.fillRect(-3, 3, 2, 3);
   } else if (b.type === TileType.BADNIK_ORBINAUT) {
-    // Neo Starlight 1: Orbiting Spike-Mine Orbinaut (Damages like spikes if jumped on!)
-    ctx.fillStyle = '#0EA5E9';
+    // Classic Star Light Orbinaut with armored chrome seam & gleaming spike mines!
+    ctx.fillStyle = '#0284C7';
     ctx.beginPath();
-    ctx.arc(0, 0, 9, 0, Math.PI * 2);
+    ctx.arc(0, 0, 10, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#090D16';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = '#38BDF8';
+    ctx.beginPath();
+    ctx.arc(-2, -3, 4, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = '#FACC15';
     ctx.fillRect(2, -3, 4, 4);
+    ctx.fillStyle = '#090D16';
+    ctx.fillRect(4, -2, 2, 2);
+
     for (let m = 0; m < 4; m++) {
       const ang = tick * 0.09 + (m * Math.PI) / 2;
       const mx = Math.cos(ang) * 16;
       const my = Math.sin(ang) * 16;
-      ctx.fillStyle = '#CBD5E1';
+      ctx.fillStyle = '#94A3B8';
       ctx.beginPath();
       ctx.arc(mx, my, 4.5, 0, Math.PI * 2);
       ctx.fill();
-      // Sharp spike points on each orbiting mine
       ctx.fillStyle = '#F8FAFC';
       ctx.fillRect(mx - 1, my - 7, 2, 3);
       ctx.fillRect(mx - 1, my + 4, 2, 3);
@@ -4002,31 +3515,54 @@ function drawBadnik(ctx: CanvasRenderingContext2D, b: ActiveBadnik, tick: number
       ctx.fillRect(mx + 4, my - 1, 3, 2);
     }
   } else if (b.type === TileType.BADNIK_BOMB) {
-    // Neo Starlight 2: Proximity Shrapnel Walking Bomb
+    // Walking Fuse Bomb Badnik with animated feet & sparking fuse!
+    const step = Math.sin(tick * 0.3) * 3;
+    ctx.fillStyle = '#94A3B8';
+    ctx.fillRect(-6 + step, 10, 5, 4);
+    ctx.fillRect(2 - step, 10, 5, 4);
+
     ctx.fillStyle = b.isCharging && tick % 4 < 2 ? '#EF4444' : '#1E293B';
     ctx.beginPath();
-    ctx.arc(0, 2, 10, 0, Math.PI * 2);
+    ctx.arc(0, 1, 10.5, 0, Math.PI * 2);
     ctx.fill();
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Brass fuse collar & burning sparks
     ctx.fillStyle = '#FACC15';
-    ctx.fillRect(-2, -12, 4, 5);
+    ctx.fillRect(-3, -12, 6, 4);
+    ctx.fillStyle = tick % 4 < 2 ? '#F97316' : '#FEF08A';
+    ctx.beginPath();
+    ctx.arc(0, -15, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cyclops optic visor
     ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(2, -2, 4, 4);
+    ctx.fillRect(2, -3, 5, 4);
+    ctx.fillStyle = '#EF4444';
+    ctx.fillRect(4, -2, 2, 2);
   } else if (b.type === TileType.BADNIK_SPINY) {
-    // Hill Top Peaks 1: Twin Plasma-Mortar Spiny
+    // Hill Top Spiny Badnik with twin plasma mortar nozzles & creeping treads!
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(-12, 5, 24, 5);
     ctx.fillStyle = '#0284C7';
     ctx.beginPath();
-    ctx.arc(0, 2, 11, Math.PI, 0);
+    ctx.arc(0, 5, 11.5, Math.PI, 0);
     ctx.fill();
+    ctx.strokeStyle = '#090D16';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
     ctx.fillStyle = '#F43F5E';
     for (let s = -8; s <= 8; s += 8) {
       ctx.beginPath();
-      ctx.moveTo(s - 3, -6);
-      ctx.lineTo(s, -14);
-      ctx.lineTo(s + 3, -6);
+      ctx.moveTo(s - 3, -4);
+      ctx.lineTo(s, -13);
+      ctx.lineTo(s + 3, -4);
       ctx.fill();
     }
     ctx.fillStyle = '#FACC15';
-    ctx.fillRect(4, -3, 4, 3);
+    ctx.fillRect(4, -1, 4, 3);
   }
   ctx.restore();
 }
@@ -4131,7 +3667,7 @@ function drawPlayerSprite(ctx: CanvasRenderingContext2D, p: PlayerEntity, tick: 
     ctx.restore();
   }
 
-  ctx.scale(p.facing, 1);
+  ctx.scale(p.facing, p.gravityDir ?? 1);
 
   const isBall =
     p.state === 'roll' ||

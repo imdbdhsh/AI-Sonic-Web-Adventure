@@ -38,8 +38,7 @@ type TextureCategory =
   | 'white_blocks'
   | 'terrain'
   | 'gimmicks'
-  | 'items'
-  | 'bosses';
+  | 'items';
 
 interface TextureSlotMeta {
   key: EditableTextureKey;
@@ -124,10 +123,6 @@ const TEXTURE_SLOTS: TextureSlotMeta[] = [
   { key: 'monitorSuper', label: 'Monitor: Super "S"', category: 'items' },
   { key: 'checkpoint', label: 'Star Post Checkpoint', category: 'items' },
   { key: 'goalPost', label: 'Goal Signpost', category: 'items' },
-
-  // Mecha Boss Plates (Chemical Plant & Mystic Caverns Act 2 bosses)
-  { key: 'bossChemical', label: 'Slime-Crusher Mech Plate', category: 'bosses' },
-  { key: 'bossMystic', label: 'Egg Drill-Crusher Plate', category: 'bosses' },
 ];
 
 const QUICK_SWATCHES = [
@@ -655,7 +650,6 @@ export const TilesetStudio: React.FC<TilesetStudioProps> = ({
                   ['terrain', 'Terrain & Slopes (20)'],
                   ['gimmicks', 'Gimmicks & Hazards (24)'],
                   ['items', 'Rings & Monitors (15)'],
-                  ['bosses', 'Mecha Boss Plates (2)'],
                 ] as const
               ).map(([catKey, catLabel]) => (
                 <button
@@ -669,7 +663,7 @@ export const TilesetStudio: React.FC<TilesetStudioProps> = ({
                   }}
                   className={`px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                     textureCategory === catKey
-                      ? 'bg-blue-600 text-white'
+                      ? 'bg-blue-600 text-white shadow-sm'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >

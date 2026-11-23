@@ -132,7 +132,6 @@ export enum TileType {
   GIMMICK_TUBE_EXIT = 90,    // Chemical Plant: Travel Tube Exit (Launches players out)
   BOSS_CHEMICAL = 91,        // Chemical Plant Act 2 Boss: Hydraulic Slime-Crusher & Siphon Mech
   BOSS_MYSTIC = 92,          // Mystic Caverns Act 2 Boss: Egg Drill-Crusher
-  BOSS_CUSTOM = 93,          // Custom Designed Boss (Custom HP, AI, Textures, Bumpers, Spikes & Arena)
 }
 
 export enum SpecialTileType {
@@ -295,87 +294,6 @@ export interface TilesetConfig {
   };
 }
 
-export type BossMovementAI =
-  | 'eggman_hover'       // Classic hovering Eggmobile with swing / drop
-  | 'silversonic_dash'   // Roller-skate dash, spike leap, razor roll
-  | 'deathegg_mech'      // Giant Death Egg walking mech with rocket claws and targeting
-  | 'drill_charge'       // Mystic drill rev, burrow & wall charge
-  | 'chemical_piston'    // Hydraulic piston stomp, flood & vortex
-  | 'magma_dropper'      // Lava swooper dropping fire bombs
-  | 'sine_patrol'        // Undulating sine-wave dive bomber
-  | 'bounce_frenzy';     // Erratic pinball bumper bouncing mech
-
-export type BossTexturePreset =
-  | 'custom'             // Custom colors and custom pixel matrix
-  | 'silversonic'        // Silver Sonic Mecha Mk. I
-  | 'deathegg'           // Giant Death Egg Robot
-  | 'eggman_classic'     // Classic Red Eggmobile
-  | 'egg_drill'          // Heavy Drill Mech
-  | 'egg_chemical'       // Hydraulic Chem Pod
-  | 'shadow_metal'       // Dark Obsidian & Neon Cyber Mech
-  | 'golden_mecha';      // Gold Plated Super-Egg Mech
-
-export type BossAttackType =
-  | 'none'
-  | 'wrecking_ball'      // Swinging wrecking ball
-  | 'plasma_fire'        // Forward plasma shots
-  | 'magma_bomb'         // Dropping explosive fire bombs
-  | 'laser_sweep'        // Sweeping cyber laser / homing sparks
-  | 'spikes_radial'      // 6-spike radial burst
-  | 'rocket_claws';      // Rocket propelled projectile arms
-
-export interface BossAttachmentConfig {
-  bumpersLeft: boolean;
-  bumpersRight: boolean;
-  bumpersTop: boolean;
-  bumpersBottom: boolean;
-  spikesFront: boolean;
-  spikesTop: boolean;
-  spikesBottom: boolean;
-  spikesRear: boolean;
-}
-
-export interface BossHitboxConfig {
-  coreRadius: number;           // Radius of weak point / cockpit core in px (e.g. 28)
-  coreOffsetX: number;          // X offset of weak point from center (e.g. 0)
-  coreOffsetY: number;          // Y offset of weak point from center (e.g. 0)
-  contactDamageRadius: number;  // Radius of contact damage body hurtbox in px (e.g. 26)
-  contactOffsetX: number;       // X offset for contact damage (e.g. 0)
-  contactOffsetY: number;       // Y offset for contact damage (e.g. 0)
-}
-
-export interface CustomBossConfig {
-  id: string;            // Unique identifier e.g. "boss_custom_1"
-  name: string;          // e.g. "Silver Sonic", "Death Egg Robot", "Egg Deflector"
-  title: string;         // Subtitle e.g. "Mecha Sonic Mk. I Prototype"
-  hp: number;            // 1 to 50 HP (default 10)
-  maxHp: number;
-  movementAI: BossMovementAI;
-  moveSpeed: number;     // 1 to 10 (default 3.5)
-  arenaRadius: number;   // 150 to 900 (default 340 px)
-  attackType: BossAttackType;
-  attackInterval: number;// 30 to 240 frames (default 80)
-  
-  // Attachments: Bumpers & Spikes
-  attachments: BossAttachmentConfig;
-  bumperBounciness: number; // 6 to 18 (default 12)
-
-  // Custom Hitbox Editor Settings
-  hitbox?: BossHitboxConfig;
-  
-  // Visuals & Textures
-  texturePreset: BossTexturePreset;
-  primaryColor: string;    // Hull / chassis primary
-  secondaryColor: string;  // Accent / stripes
-  glowColor: string;       // Visor / thrusters / bumper core
-  trimColor: string;       // Hazard trim / metal plating
-  scale: number;           // 0.8 to 2.5
-  customPixels?: string[][]; // 16x16 pixel insignia matrix
-  
-  // Rewards & drops
-  defeatReward: 'goal_post' | 'giant_ring' | 'ring_shower_20' | 'chaos_emerald';
-}
-
 export type BackgroundTheme =
   | 'default'
   | 'deathegg'
@@ -387,6 +305,44 @@ export type BackgroundTheme =
   | 'cyber_grid'
   | 'sunset_mountains'
   | 'deep_space';
+
+export type BackgroundLayerType =
+  | 'gradient_band'
+  | 'stars'
+  | 'celestial'
+  | 'clouds'
+  | 'mountains'
+  | 'hills'
+  | 'trees'
+  | 'buildings'
+  | 'water'
+  | 'particles'
+  | 'custom_shape'
+  | 'custom_image';
+
+export interface BackgroundLayer {
+  id: string;
+  name: string;
+  visible: boolean;
+  type: BackgroundLayerType;
+  parallaxX: number;
+  parallaxY: number;
+  offsetX: number;
+  offsetY: number;
+  scale: number;
+  width: number;
+  height: number;
+  opacity: number;
+  rotationDeg: number;
+  tint: string;
+  scrollSpeedX: number;
+  colorPrimary: string;
+  colorSecondary: string;
+  count: number;
+  shapeKind?: 'circle' | 'diamond' | 'rect' | 'grid' | 'palm' | 'crystal';
+  imageDataUrl?: string;
+  repeatX?: boolean;
+}
 
 export interface CustomBackgroundConfig {
   theme: BackgroundTheme;
@@ -401,6 +357,112 @@ export interface CustomBackgroundConfig {
   distantCity: boolean;
   waterReflect: boolean;
   gridFloor: boolean;
+  layers?: BackgroundLayer[];
+}
+
+export type CurvedTerrainShape =
+  | 'circle'
+  | 'semicircle'
+  | 'quarter_circle'
+  | 'arc'
+  | 'curved_slope'
+  | 'curved_wall'
+  | 'curved_ceiling'
+  | 'loop_360';
+
+export type CurvedCollisionMode =
+  | 'solid'
+  | 'one_way_top'
+  | 'inner_concave'
+  | 'loop_physical';
+
+export type CurvedVisualStyle =
+  | 'terrain'
+  | 'brick'
+  | 'checkered'
+  | 'metal'
+  | 'custom';
+
+export interface CurvedTerrainPiece {
+  id: string;
+  shape: CurvedTerrainShape;
+  x: number;
+  y: number;
+  radius: number;
+  radiusY?: number;
+  thickness: number; // 0 = filled solid, >0 = ring/shell thickness
+  startDeg: number;
+  endDeg: number;
+  rotationDeg: number;
+  concave: boolean;
+  collisionMode: CurvedCollisionMode;
+  style: CurvedVisualStyle;
+  fillColor?: string;
+  topColor?: string;
+  layer?: 'fg' | 'bg';
+}
+
+export type GimmickType =
+  | 'water_zone'
+  | 'collapsing_ledge'
+  | 'seesaw'
+  | 'spinning_barrel'
+  | 'launch_cannon'
+  | 'pulley_handle'
+  | 'bouncy_mushroom'
+  | 'gravity_flip';
+
+export interface GimmickObject {
+  id: string;
+  type: GimmickType;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotationDeg: number;
+  // Gimmick-specific configurable properties
+  waterCurrentVx?: number;
+  buoyancy?: number;
+  waterTint?: string;
+  breatheTimeSec?: number;
+  collapseDelayFrames?: number;
+  respawnFrames?: number;
+  segments?: number;
+  power?: number;
+  speed?: number;
+  amplitude?: number;
+  length?: number;
+  autoSweep?: boolean;
+  minDeg?: number;
+  maxDeg?: number;
+  gravityDir?: 1 | -1 | 0;
+}
+
+export interface RuntimeGimmickState {
+  id: string;
+  type: GimmickType;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotationDeg: number;
+  tiltAngle: number;
+  tiltAngularVel: number;
+  barrelOffsetY: number;
+  barrelPhase: number;
+  barrelPushEnergy: number;
+  cannonAngleDeg: number;
+  cannonSweepDir: 1 | -1;
+  cannonCooldown: number;
+  pulleyPos: number;
+  pulleyDir: 1 | -1;
+  mushroomSquash: number;
+  collapseTriggered: boolean;
+  collapseTimer: number;
+  collapseRespawnTimer: number;
+  collapsedSegments: number[];
+  triggerFlash: number;
+  config: GimmickObject;
 }
 
 export interface LevelData {
@@ -415,8 +477,9 @@ export interface LevelData {
   bgGrid?: number[][]; // [row][col] Background layer (renders behind foreground & players!)
   p1Spawn: { x: number; y: number };
   p2Spawn: { x: number; y: number };
-  customBosses?: CustomBossConfig[];
   customBackground?: CustomBackgroundConfig;
+  curvedTiles?: CurvedTerrainPiece[];
+  gimmicks?: GimmickObject[];
 }
 
 export interface LevelCheckpointSession {
@@ -510,6 +573,26 @@ export interface PlayerEntity {
   // Redone 360° Loop-de-Loop state & Ray swoop pitch
   loopProgress?: number;
   raySwoopPitch?: number;
+  // Advanced 360° Curved Physics, Water, Gravity & Gimmick Interaction State
+  surfaceNormalX?: number;
+  surfaceNormalY?: number;
+  gravityDir?: 1 | -1;
+  loopPlane?: 0 | 1;
+  inWater?: boolean;
+  breathTimer?: number;
+  maxBreathFrames?: number;
+  drownWarnStep?: number;
+  coyoteTimer?: number;
+  jumpBufferTimer?: number;
+  lastStepSoundDist?: number;
+  grabbedGimmickId?: string | null;
+  grabbedProgress?: number;
+  gimmickCooldown?: number;
+  wasOnGround?: boolean;
+  preGroundVy?: number;
+  onCurveSurface?: boolean;
+  loopEntryDir?: 1 | -1 | 0;
+  curveDetachCooldown?: number;
 }
 
 export interface TubeTravelState {
@@ -621,8 +704,7 @@ export interface ActiveBoss {
     | 'chemical'
     | 'mystic'
     | 'silversonic'
-    | 'deathegg'
-    | 'custom';
+    | 'deathegg';
   x: number;
   y: number;
   startX: number;
@@ -660,7 +742,6 @@ export interface ActiveBoss {
   drillSpinning?: boolean;
   ceilingBurrow?: boolean;
   slamLanded?: boolean;      // Ground-slam impact already resolved this phase
-  customConfig?: CustomBossConfig;
 }
 
 export interface BadnikProjectile {
@@ -740,7 +821,6 @@ export interface CustomStagePackage {
   audio: {
     sfxPatches: Record<string, SfxPatch>;
   };
-  customBosses?: CustomBossConfig[];
   customBackground?: CustomBackgroundConfig;
 }
 

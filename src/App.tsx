@@ -3,7 +3,6 @@ import { CheckCircle2, Copy, Download, Upload, Volume2, VolumeX, X } from 'lucid
 import { SfxPatchKey, soundFX } from './audio/soundEngine';
 import { AudioStudio } from './components/AudioStudio';
 import { BackgroundEditor } from './components/BackgroundEditor';
-import { BossEditor } from './components/BossEditor';
 import { GameStage } from './components/GameStage';
 import { LevelEditor } from './components/LevelEditor';
 import { MultiplayerGuide } from './components/MultiplayerGuide';
@@ -34,7 +33,6 @@ type ActiveWorkspaceTab =
   | 'play'
   | 'play-game'
   | 'editor'
-  | 'boss-editor'
   | 'bg-editor'
   | 'special'
   | 'audio'
@@ -429,7 +427,6 @@ export default function App() {
         exportedAt: new Date().toISOString(),
         level: {
           ...targetLevel,
-          customBosses: targetLevel.customBosses,
           customBackground: targetLevel.customBackground,
         },
         activeTileset: targetTileset,
@@ -437,7 +434,6 @@ export default function App() {
         audio: {
           sfxPatches: soundFX.getPatches(),
         },
-        customBosses: targetLevel.customBosses,
         customBackground: targetLevel.customBackground,
       };
 
@@ -544,10 +540,6 @@ export default function App() {
               ? `custom-stage-${Date.now().toString().slice(-5)}`
               : rawLevel.id;
 
-          const customBosses =
-            (parsed.level && parsed.level.customBosses) ||
-            parsed.customBosses ||
-            rawLevel.customBosses;
           const customBackground =
             (parsed.level && parsed.level.customBackground) ||
             parsed.customBackground ||
@@ -559,7 +551,8 @@ export default function App() {
             name: rawLevel.name || 'Imported Custom Zone',
             act: Math.max(1, Number(rawLevel.act) || 1),
             author: rawLevel.author || 'Custom Stage Creator',
-            customBosses: customBosses || undefined,
+            curvedTiles: Array.isArray(rawLevel.curvedTiles) ? rawLevel.curvedTiles : [],
+            gimmicks: Array.isArray(rawLevel.gimmicks) ? rawLevel.gimmicks : [],
             customBackground: customBackground || undefined,
           };
 
@@ -587,15 +580,18 @@ export default function App() {
           if (restoredAudio) {
             extras.push('edited SFX sounds');
           }
-          if (customBosses && Array.isArray(customBosses) && customBosses.length > 0) {
-            extras.push('custom boss AI & code');
-          }
           if (customBackground) {
             extras.push('custom background');
           }
+          if (importedLevel.curvedTiles && importedLevel.curvedTiles.length > 0) {
+            extras.push(`${importedLevel.curvedTiles.length} curved tiles`);
+          }
+          if (importedLevel.gimmicks && importedLevel.gimmicks.length > 0) {
+            extras.push(`${importedLevel.gimmicks.length} gimmicks`);
+          }
           setPackageNotice(
             `Imported stage "${importedLevel.name} (Act ${importedLevel.act})"${
-              extras.length > 0 ? ` including ${extras.join(' and ')}!` : '!'
+              extras.length > 0 ? ` including ${extras.join(', ')}!` : '!'
             }`
           );
         } else if (incomingTilesetList.length > 0 || restoredAudio) {
@@ -894,7 +890,6 @@ export default function App() {
               ['play', 'Play Zone'],
               ['play-game', 'Play Game (No Cheats)'],
               ['editor', 'Level Editor'],
-              ['boss-editor', 'Custom Boss Studio'],
               ['bg-editor', 'Background Studio'],
               ['special', 'Special Stages (S1 & S3)'],
               ['audio', 'SFX Sound Editor'],
@@ -1162,15 +1157,6 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'boss-editor' && (
-          <div className="p-4 sm:p-6 max-w-6xl mx-auto">
-            <BossEditor
-              level={levels.find((l) => l.id === activeLevelId) || levels[0]}
-              onUpdateLevel={handleUpdateLevel}
-              onClose={() => setActiveTab('editor')}
-            />
-          </div>
-        )}
 
         {activeTab === 'bg-editor' && (
           <div className="p-4 sm:p-6 max-w-5xl mx-auto">

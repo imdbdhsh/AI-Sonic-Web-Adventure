@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Download,
   Edit3,
+  Music,
   Pause,
   Play,
   RotateCcw,
@@ -11,12 +12,14 @@ import {
   SplitSquareVertical,
   Trophy,
   Upload,
+  Volume2,
 } from 'lucide-react';
+import { soundFX } from '../audio/soundEngine';
 import {
-  CHAOS_EMERALD_INFO,
   CHARACTER_SPECS,
-  SUPER_EMERALD_INFO,
 } from '../data/presets';
+import { spawnGimmicksFromLevel } from '../engine/gimmickSystem';
+import { drawInGameHud } from '../engine/hudRenderer';
 import {
   createPlayerEntity,
   spawnBadniksFromGrid,
@@ -105,6 +108,9 @@ interface HudTelemetry {
   actCleared: boolean;
   gameOver: boolean;
   winnerLabel: string | null;
+  p1InWater: boolean;
+  p1BreathSec: number;
+  p1GravityDir: 1 | -1;
 }
 
 export const GameStage: React.FC<GameStageProps> = ({
@@ -154,8 +160,6 @@ export const GameStage: React.FC<GameStageProps> = ({
   const allEmeraldsCollected = chaosEmeralds.every(Boolean);
   const allSuperEmeraldsCollected =
     allEmeraldsCollected && superEmeralds.every(Boolean);
-  const emeraldCount = chaosEmeralds.filter(Boolean).length;
-  const superEmeraldCount = superEmeralds.filter(Boolean).length;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [isPaused, setIsPaused] = useState(false);
@@ -204,7 +208,18 @@ export const GameStage: React.FC<GameStageProps> = ({
     actCleared: false,
     gameOver: false,
     winnerLabel: null,
+    p1InWater: false,
+    p1BreathSec: 30,
+    p1GravityDir: 1,
   });
+
+  const [musicOn, setMusicOn] = useState<boolean>(() => soundFX.isMusicPlaying());
+  const [sfxVol, setSfxVol] = useState<number>(() => soundFX.getSfxVolume());
+  const [musicVol, setMusicVol] = useState<number>(() => soundFX.getMusicVolume());
+
+  useEffect(() => {
+    soundFX.setMusicTheme(activeTileset.decorStyle);
+  }, [activeTileset.decorStyle]);
 
   // Live Keyboard & Gamepad Input Ref
   const keysDownRef = useRef<Set<string>>(new Set());
@@ -266,6 +281,12 @@ export const GameStage: React.FC<GameStageProps> = ({
   onChangeLivesRef.current = onChangeLives;
   const onGameOverRef = useRef(onGameOver);
   onGameOverRef.current = onGameOver;
+  const showTouchRef = useRef<boolean>(showTouchControls);
+  showTouchRef.current = showTouchControls;
+  const chaosRef = useRef<boolean[]>(chaosEmeralds);
+  chaosRef.current = chaosEmeralds;
+  const superEmRef = useRef<boolean[]>(superEmeralds);
+  superEmRef.current = superEmeralds;
 
   // Automatically trigger Game Over reset after 3.2s when player runs out of lives
   useEffect(() => {
@@ -357,6 +378,7 @@ export const GameStage: React.FC<GameStageProps> = ({
       scatteredRings: [],
       particles: [],
       hazards: [],
+      gimmicks: spawnGimmicksFromLevel(activeLevel),
       players: multiplayerMode === 'single' ? [p1] : [p1, p2],
       allEmeraldsCollected,
       allSuperEmeraldsCollected,
@@ -582,6 +604,11 @@ export const GameStage: React.FC<GameStageProps> = ({
             const isSplit =
               multiplayerMode === 'coop_split' || multiplayerMode === 'versus_split';
 
+            const activeBoss =
+              stepCtx.bosses.find((b) => b.alive && b.engaged) ||
+              stepCtx.bosses.find((b) => b.alive) ||
+              null;
+
             if (!isSplit) {
               let camX = p1.camX;
               let camY = p1.camY;
@@ -609,16 +636,23 @@ export const GameStage: React.FC<GameStageProps> = ({
                 stepCtx.particles,
                 tick,
                 false,
-                stepCtx.hazards
+                stepCtx.hazards,
+                false,
+                stepCtx.gimmicks
               );
-              drawCanvasLifeBadge(
-                ctx,
-                16,
-                h - 42,
-                CHARACTER_SPECS[p1.character].name.toUpperCase(),
-                CHARACTER_SPECS[p1.character].primaryColor,
-                p1.lives
-              );
+              drawInGameHud(ctx, {
+                viewWidth: w,
+                viewHeight: h,
+                player: p1,
+                partner: multiplayerMode !== 'single' ? p2 : null,
+                level: activeLevel,
+                elapsedMs: stepCtx.elapsedMs,
+                globalTick: tick,
+                chaosEmeralds: chaosRef.current,
+                superEmeralds: superEmRef.current,
+                activeBoss,
+                hasTouchControls: showTouchRef.current,
+              });
             } else if (splitOrientation === 'horizontal') {
               const halfH = Math.floor(h / 2);
 
@@ -643,15 +677,24 @@ export const GameStage: React.FC<GameStageProps> = ({
                 stepCtx.particles,
                 tick,
                 false,
-                stepCtx.hazards
+                stepCtx.hazards,
+                false,
+                stepCtx.gimmicks
               );
-              drawViewportCornerLabel(
-                ctx,
-                12,
-                12,
-                `P1 · ${(p1.isHyper ? CHARACTER_SPECS[p1.character].hyperName : p1.isSuper ? CHARACTER_SPECS[p1.character].superName : CHARACTER_SPECS[p1.character].name).toUpperCase()}`,
-                p1.isHyper ? '#38BDF8' : p1.isSuper ? '#FACC15' : '#3B82F6'
-              );
+              drawInGameHud(ctx, {
+                viewWidth: w,
+                viewHeight: halfH,
+                player: p1,
+                partner: p2,
+                level: activeLevel,
+                elapsedMs: stepCtx.elapsedMs,
+                globalTick: tick,
+                chaosEmeralds: chaosRef.current,
+                superEmeralds: superEmRef.current,
+                activeBoss,
+                playerLabel: 'P1',
+                compact: true,
+              });
               ctx.restore();
 
               ctx.save();
@@ -676,15 +719,24 @@ export const GameStage: React.FC<GameStageProps> = ({
                 stepCtx.particles,
                 tick,
                 false,
-                stepCtx.hazards
+                stepCtx.hazards,
+                false,
+                stepCtx.gimmicks
               );
-              drawViewportCornerLabel(
-                ctx,
-                12,
-                12,
-                `P2 · ${(p2.isHyper ? CHARACTER_SPECS[p2.character].hyperName : p2.isSuper ? CHARACTER_SPECS[p2.character].superName : CHARACTER_SPECS[p2.character].name).toUpperCase()}`,
-                p2.isHyper ? '#38BDF8' : p2.isSuper ? '#FACC15' : '#F59E0B'
-              );
+              drawInGameHud(ctx, {
+                viewWidth: w,
+                viewHeight: halfH,
+                player: p2,
+                partner: p1,
+                level: activeLevel,
+                elapsedMs: stepCtx.elapsedMs,
+                globalTick: tick,
+                chaosEmeralds: chaosRef.current,
+                superEmeralds: superEmRef.current,
+                activeBoss,
+                playerLabel: 'P2',
+                compact: true,
+              });
               ctx.restore();
 
               ctx.fillStyle = '#090D16';
@@ -715,15 +767,24 @@ export const GameStage: React.FC<GameStageProps> = ({
                 stepCtx.particles,
                 tick,
                 false,
-                stepCtx.hazards
+                stepCtx.hazards,
+                false,
+                stepCtx.gimmicks
               );
-              drawViewportCornerLabel(
-                ctx,
-                12,
-                12,
-                `P1 · ${(p1.isHyper ? CHARACTER_SPECS[p1.character].hyperName : p1.isSuper ? CHARACTER_SPECS[p1.character].superName : CHARACTER_SPECS[p1.character].name).toUpperCase()}`,
-                p1.isHyper ? '#38BDF8' : p1.isSuper ? '#FACC15' : '#3B82F6'
-              );
+              drawInGameHud(ctx, {
+                viewWidth: halfW,
+                viewHeight: h,
+                player: p1,
+                partner: p2,
+                level: activeLevel,
+                elapsedMs: stepCtx.elapsedMs,
+                globalTick: tick,
+                chaosEmeralds: chaosRef.current,
+                superEmeralds: superEmRef.current,
+                activeBoss,
+                playerLabel: 'P1',
+                compact: true,
+              });
               ctx.restore();
 
               ctx.save();
@@ -748,15 +809,24 @@ export const GameStage: React.FC<GameStageProps> = ({
                 stepCtx.particles,
                 tick,
                 false,
-                stepCtx.hazards
+                stepCtx.hazards,
+                false,
+                stepCtx.gimmicks
               );
-              drawViewportCornerLabel(
-                ctx,
-                12,
-                12,
-                `P2 · ${(p2.isHyper ? CHARACTER_SPECS[p2.character].hyperName : p2.isSuper ? CHARACTER_SPECS[p2.character].superName : CHARACTER_SPECS[p2.character].name).toUpperCase()}`,
-                p2.isHyper ? '#38BDF8' : p2.isSuper ? '#FACC15' : '#F59E0B'
-              );
+              drawInGameHud(ctx, {
+                viewWidth: halfW,
+                viewHeight: h,
+                player: p2,
+                partner: p1,
+                level: activeLevel,
+                elapsedMs: stepCtx.elapsedMs,
+                globalTick: tick,
+                chaosEmeralds: chaosRef.current,
+                superEmeralds: superEmRef.current,
+                activeBoss,
+                playerLabel: 'P2',
+                compact: true,
+              });
               ctx.restore();
 
               ctx.fillStyle = '#090D16';
@@ -821,6 +891,9 @@ export const GameStage: React.FC<GameStageProps> = ({
             actCleared,
             gameOver: Boolean(p1.gameOverTriggered || p1.lives <= 0),
             winnerLabel,
+            p1InWater: Boolean(p1.inWater),
+            p1BreathSec: Math.max(0, Math.ceil((p1.breathTimer ?? 1800) / 60)),
+            p1GravityDir: p1.gravityDir ?? 1,
           });
         }
       }
@@ -1037,6 +1110,59 @@ export const GameStage: React.FC<GameStageProps> = ({
           )}
 
           <button
+            onClick={() => {
+              if (soundFX.isMusicPlaying()) {
+                soundFX.stopMusic();
+                setMusicOn(false);
+              } else {
+                soundFX.startMusic(activeTileset.decorStyle);
+                setMusicOn(true);
+              }
+            }}
+            className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+              musicOn
+                ? 'bg-emerald-600/25 border-emerald-500 text-emerald-300'
+                : 'bg-[#0B0F19] border-slate-800 text-slate-300 hover:text-white'
+            }`}
+            title="Toggle 16-Bit Zone Background Music"
+          >
+            <Music className="w-3.5 h-3.5" />
+            <span>{musicOn ? 'BGM: ON' : 'BGM: OFF'}</span>
+          </button>
+
+          <div className="hidden xl:flex items-center gap-2 bg-[#0B0F19] px-2.5 py-1.5 rounded-lg border border-slate-800 text-[11px] text-slate-400">
+            <Volume2 className="w-3.5 h-3.5 text-blue-400" />
+            <span>SFX</span>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={sfxVol}
+              onChange={(e) => {
+                const v = parseFloat(e.target.value);
+                setSfxVol(v);
+                soundFX.setSfxVolume(v);
+              }}
+              className="w-14 accent-blue-500 cursor-pointer"
+            />
+            <span>BGM</span>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={musicVol}
+              onChange={(e) => {
+                const v = parseFloat(e.target.value);
+                setMusicVol(v);
+                soundFX.setMusicVolume(v);
+              }}
+              className="w-14 accent-emerald-500 cursor-pointer"
+            />
+          </div>
+
+          <button
             onClick={() => setShowTouchControls((v) => !v)}
             className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
               showTouchControls
@@ -1108,190 +1234,7 @@ export const GameStage: React.FC<GameStageProps> = ({
         </div>
       </div>
 
-      {/* Unobtrusive 16-Bit HUD Header Bar */}
-      <div className="bg-[#131B2E] border border-slate-800 rounded-xl px-5 py-3 grid grid-cols-1 md:grid-cols-3 gap-4 items-center">
-        {/* Player 1 Telemetry & Super / Hyper Form Trigger */}
-        <div className="flex items-center justify-between md:justify-start gap-4">
-          <div>
-            <div className="flex items-center gap-2 text-xs text-slate-400">
-              <span>
-                P1 ·{' '}
-                {hud.p1IsHyper ? (
-                  <strong className="text-sky-300">
-                    {CHARACTER_SPECS[p1Character].hyperName}
-                  </strong>
-                ) : hud.p1IsSuper ? (
-                  <strong className="text-yellow-300">
-                    {CHARACTER_SPECS[p1Character].superName}
-                  </strong>
-                ) : (
-                  CHARACTER_SPECS[p1Character].fullName
-                )}
-              </span>
-            </div>
-            <div className="flex items-center gap-3 mt-0.5 font-mono text-sm">
-              <span
-                className="px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-300 font-bold text-xs"
-                title={`1-UP at ${hud.p1NextLifeRings} Rings or 1-UP Monitor! 0 Lives = Game Over!`}
-              >
-                LIVES ×{hud.p1Lives}
-              </span>
-              <span
-                className={
-                  hud.p1Rings === 0 ? 'text-amber-400 font-bold' : 'text-yellow-300 font-bold'
-                }
-              >
-                RINGS: {hud.p1Rings}
-              </span>
-              <span className="text-slate-600">·</span>
-              <span className="text-slate-200">SCORE: {hud.p1Score}</span>
-            </div>
-          </div>
-
-          <div className="text-xs font-mono text-slate-400 hidden sm:block">
-            <div>SPD: {hud.p1Speed.toFixed(1)}</div>
-            <div className="uppercase text-blue-400">{hud.p1State}</div>
-          </div>
-
-          {allEmeraldsCollected && hud.p1Rings >= 50 && !hud.p1IsSuper && (
-            <button
-              onClick={() => {
-                manualSuperRequestRef.current = true;
-              }}
-              className={`flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold rounded-lg shadow-lg transition-colors cursor-pointer ${
-                allSuperEmeraldsCollected
-                  ? 'bg-sky-400 hover:bg-sky-300 text-slate-950'
-                  : 'bg-amber-400 hover:bg-amber-300 text-slate-950'
-              }`}
-              title="Press C / Shift or Click to Transform!"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Go {p1TransformName}! (C)</span>
-            </button>
-          )}
-        </div>
-
-        {/* Center Zone Timer, Chaos & Super Emeralds & Race Progress */}
-        <div className="flex flex-col items-center justify-center">
-          <div className="flex items-center gap-3 text-xs text-slate-400">
-            <span>
-              {activeLevel.name} · Act {activeLevel.act} · TIME{' '}
-              <strong className="font-mono text-white">
-                {formatTimer(hud.elapsedMs)}
-              </strong>
-            </span>
-            {hud.bossHp !== null && hud.bossMaxHp !== null && (
-              <span className="font-mono text-rose-400 font-bold">
-                ·{' '}
-                {hud.bossType === 'deathegg'
-                  ? `DEATH EGG ROBOT HP: ${hud.bossHp}/${hud.bossMaxHp}`
-                  : hud.bossType === 'silversonic'
-                  ? `SILVER SONIC HP: ${hud.bossHp}/${hud.bossMaxHp}`
-                  : hud.bossType === 'marble'
-                  ? `MARBLE MAGMA BOSS HP: ${hud.bossHp}/${hud.bossMaxHp}`
-                  : hud.bossType === 'starlight'
-                  ? `STARLIGHT CYBER BOSS HP: ${hud.bossHp}/${hud.bossMaxHp}`
-                  : hud.bossType === 'hilltop'
-                  ? `HILL TOP PYRO BOSS HP: ${hud.bossHp}/${hud.bossMaxHp}`
-                  : hud.bossType === 'chemical'
-                  ? `SLIME-CRUSHER MECH HP: ${hud.bossHp}/${hud.bossMaxHp}`
-                  : hud.bossType === 'mystic'
-                  ? `EGG DRILL-CRUSHER HP: ${hud.bossHp}/${hud.bossMaxHp}`
-                  : hud.bossType === 'custom'
-                  ? `CUSTOM BOSS HP: ${hud.bossHp}/${hud.bossMaxHp}`
-                  : `EGGMAN HP: ${hud.bossHp}/${hud.bossMaxHp}`}
-              </span>
-            )}
-          </div>
-
-          {/* 7 Chaos Emeralds / 7 Super Emeralds Indicator Row */}
-          <div className="flex items-center gap-2 mt-1.5">
-            <span className="text-[11px] font-mono text-slate-400">
-              {allEmeraldsCollected
-                ? `SUPER EMERALDS (${superEmeraldCount}/7):`
-                : `CHAOS EMERALDS (${emeraldCount}/7):`}
-            </span>
-            <div className="flex items-center gap-1">
-              {(allEmeraldsCollected ? SUPER_EMERALD_INFO : CHAOS_EMERALD_INFO).map(
-                (em, i) => {
-                  const owned = allEmeraldsCollected
-                    ? superEmeralds[i]
-                    : chaosEmeralds[i];
-                  return (
-                    <span
-                      key={em.number}
-                      title={`${em.name}: ${owned ? 'Collected' : 'Enter a Giant Ring in the Zone!'}`}
-                      className="w-3 h-3 rotate-45 inline-block border transition-transform"
-                      style={{
-                        backgroundColor: owned ? em.color : '#0B0F19',
-                        borderColor: owned ? '#FFFFFF' : '#334155',
-                        opacity: owned ? 1 : 0.45,
-                      }}
-                    />
-                  );
-                }
-              )}
-            </div>
-          </div>
-
-          {/* Live Stage Progress Track */}
-          <div className="w-full max-w-xs h-1.5 bg-[#0B0F19] rounded-full mt-1.5 relative border border-slate-800 overflow-hidden">
-            <div
-              className="absolute top-0 bottom-0 left-0 bg-blue-500/60 transition-transform"
-              style={{ width: `${hud.p1Progress}%` }}
-            />
-            {multiplayerMode !== 'single' && (
-              <div
-                className="absolute top-0 bottom-0 left-0 bg-amber-500/60 transition-transform"
-                style={{ width: `${hud.p2Progress}%` }}
-              />
-            )}
-          </div>
-        </div>
-
-        {/* Player 2 Telemetry (or Solo mode indicator) */}
-        {multiplayerMode !== 'single' ? (
-          <div className="flex items-center justify-between md:justify-end gap-5">
-            <div className="text-xs font-mono text-slate-400 hidden sm:block text-right">
-              <div>SPD: {hud.p2Speed.toFixed(1)}</div>
-              <div className="uppercase text-amber-400">{hud.p2State}</div>
-            </div>
-            <div className="text-right">
-              <div className="text-xs text-slate-400">
-                P2 ({multiplayerMode === 'solo_ai' ? 'AI / Drop-In' : 'Human'}) ·{' '}
-                {hud.p2IsHyper ? (
-                  <strong className="text-sky-300">
-                    {CHARACTER_SPECS[p2Character].hyperName}
-                  </strong>
-                ) : hud.p2IsSuper ? (
-                  <strong className="text-yellow-300">
-                    {CHARACTER_SPECS[p2Character].superName}
-                  </strong>
-                ) : (
-                  CHARACTER_SPECS[p2Character].fullName
-                )}
-              </div>
-              <div className="flex items-center justify-end gap-3 mt-0.5 font-mono text-sm">
-                <span
-                  className={
-                    hud.p2Rings === 0 ? 'text-amber-400 font-bold' : 'text-yellow-300 font-bold'
-                  }
-                >
-                  RINGS: {hud.p2Rings}
-                </span>
-                <span className="text-slate-600">·</span>
-                <span className="text-slate-200">SCORE: {hud.p2Score}</span>
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className="flex items-center justify-end text-xs text-slate-500 font-mono">
-            <span>SOLO PLAY · NO PARTNER</span>
-          </div>
-        )}
-      </div>
-
-      {/* Main 60 FPS Game Canvas WITH IN-SCREEN LEFT JOYSTICK & RIGHT JUMP BUTTON */}
+      {/* Main 60 FPS Game Canvas WITH IN-GAME HUD & IN-SCREEN CONTROLS */}
       <div className="relative bg-[#090D16] border border-slate-800 rounded-xl overflow-hidden shadow-2xl">
         <canvas
           ref={canvasRef}
@@ -1299,6 +1242,24 @@ export const GameStage: React.FC<GameStageProps> = ({
           height={520}
           className="w-full h-auto block select-none"
         />
+
+        {/* Floating Super / Hyper Transformation Trigger inside Game Viewport when ready */}
+        {allEmeraldsCollected && hud.p1Rings >= 50 && !hud.p1IsSuper && (
+          <button
+            onClick={() => {
+              manualSuperRequestRef.current = true;
+            }}
+            className={`absolute top-3.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-extrabold rounded-lg shadow-xl border transition-transform hover:scale-105 cursor-pointer ${
+              allSuperEmeraldsCollected
+                ? 'bg-sky-400/95 hover:bg-sky-300 border-white text-slate-950'
+                : 'bg-amber-400/95 hover:bg-amber-300 border-yellow-100 text-slate-950'
+            }`}
+            title="Press C / Shift or Click to Transform!"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Go {p1TransformName}! (Press C)</span>
+          </button>
+        )}
 
         {/* IN-SCREEN Left Analog Joystick & Right Jump Button */}
         {showTouchControls && !hud.actCleared && (
@@ -1441,53 +1402,3 @@ export const GameStage: React.FC<GameStageProps> = ({
     </div>
   );
 };
-
-function drawCanvasLifeBadge(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  charName: string,
-  color: string,
-  lives: number
-) {
-  ctx.save();
-  ctx.fillStyle = 'rgba(11, 15, 25, 0.85)';
-  ctx.fillRect(x, y, 122, 28);
-  ctx.strokeStyle = '#334155';
-  ctx.lineWidth = 1.5;
-  ctx.strokeRect(x, y, 122, 28);
-
-  // Character Life Icon Box
-  ctx.fillStyle = color;
-  ctx.fillRect(x + 5, y + 5, 18, 18);
-  ctx.fillStyle = '#FFFFFF';
-  ctx.font = 'bold 10px "JetBrains Mono", monospace';
-  ctx.fillText(charName.charAt(0), x + 10, y + 18);
-
-  // Name & Life Count
-  ctx.fillStyle = '#FACC15';
-  ctx.font = 'bold 9px "JetBrains Mono", monospace';
-  ctx.fillText(charName, x + 28, y + 13);
-  ctx.fillStyle = '#FFFFFF';
-  ctx.font = 'bold 11px "JetBrains Mono", monospace';
-  ctx.fillText(`× ${Math.max(0, lives)}`, x + 28, y + 24);
-  ctx.restore();
-}
-
-function drawViewportCornerLabel(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  text: string,
-  accent: string
-) {
-  ctx.save();
-  ctx.fillStyle = 'rgba(11, 15, 25, 0.82)';
-  ctx.fillRect(x, y, 178, 22);
-  ctx.fillStyle = accent;
-  ctx.fillRect(x, y, 4, 22);
-  ctx.fillStyle = '#F8FAFC';
-  ctx.font = 'bold 11px "JetBrains Mono", monospace';
-  ctx.fillText(text, x + 10, y + 15);
-  ctx.restore();
-}
