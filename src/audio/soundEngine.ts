@@ -353,7 +353,6 @@ export const DEFAULT_SFX_PATCHES: Record<SfxPatchKey, SfxPatch> = {
 const AUDIO_STORAGE_KEYS = {
   SFX_PATCHES: 'sonic_velocity_sfx_patches_v11',
   SFX_VOL: 'sonic_velocity_sfx_vol_v1',
-  MUSIC_VOL: 'sonic_velocity_music_vol_v1',
 };
 
 const PATCH_PRIORITY: Record<SfxPatchKey, number> = {
@@ -404,37 +403,21 @@ interface ActiveVoice {
   stop: () => void;
 }
 
-const ZONE_MELODIES: Record<string, { tempoMs: number; lead: number[]; bass: number[] }> = {
-  palms: {
-    tempoMs: 138,
-    lead: [523.25, 0, 659.25, 783.99, 659.25, 0, 587.33, 523.25, 440, 0, 523.25, 659.25, 587.33, 0, 493.88, 392],
-    bass: [130.81, 130.81, 196.0, 130.81, 146.83, 146.83, 220.0, 146.83, 110.0, 110.0, 164.81, 110.0, 123.47, 123.47, 196.0, 146.83],
-  },
-  chemicalplant: {
-    tempoMs: 122,
-    lead: [329.63, 392.0, 493.88, 0, 587.33, 523.25, 493.88, 392.0, 329.63, 0, 392.0, 440.0, 493.88, 587.33, 659.25, 0],
-    bass: [82.41, 164.81, 82.41, 164.81, 98.0, 196.0, 98.0, 196.0, 110.0, 220.0, 110.0, 220.0, 123.47, 246.94, 110.0, 98.0],
-  },
-  cave: {
-    tempoMs: 165,
-    lead: [293.66, 0, 440.0, 349.23, 0, 523.25, 440.0, 0, 293.66, 392.0, 349.23, 0, 329.63, 261.63, 293.66, 0],
-    bass: [73.42, 0, 110.0, 73.42, 87.31, 0, 130.81, 87.31, 73.42, 0, 98.0, 73.42, 82.41, 65.41, 73.42, 0],
-  },
-  deathegg: {
-    tempoMs: 118,
-    lead: [220.0, 0, 261.63, 246.94, 220.0, 329.63, 311.13, 0, 220.0, 0, 349.23, 329.63, 293.66, 261.63, 246.94, 196.0],
-    bass: [55.0, 55.0, 110.0, 55.0, 65.41, 65.41, 130.81, 65.41, 58.27, 58.27, 116.54, 58.27, 61.74, 61.74, 123.47, 55.0],
-  },
-};
-
 class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
-  private musicGain: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private muted: boolean = false;
+  private sfxEnabled: boolean = (() => {
+    try {
+      const v = localStorage.getItem('sonic_velocity_sfx_enabled_v1');
+      return v === null ? true : v === 'true';
+    } catch {
+      return true;
+    }
+  })();
   private ringPanLeft: boolean = true;
 
   private sfxVolume: number = (() => {
@@ -446,24 +429,10 @@ class SoundEngine {
     }
   })();
 
-  private musicVolume: number = (() => {
-    try {
-      const v = Number(localStorage.getItem(AUDIO_STORAGE_KEYS.MUSIC_VOL));
-      return Number.isFinite(v) && v >= 0 && v <= 1 && localStorage.getItem(AUDIO_STORAGE_KEYS.MUSIC_VOL) !== null ? v : 0.3;
-    } catch {
-      return 0.3;
-    }
-  })();
-
   private lastPlayTimes: Partial<Record<SfxPatchKey, number>> = {};
   private activeVoices: ActiveVoice[] = [];
   private nextVoiceId = 1;
   private readonly MAX_VOICES = 14;
-
-  // Synthesized 16-bit FM/PSG Background Music Sequencer state
-  private musicTimer: number | null = null;
-  private musicStep: number = 0;
-  private musicTheme: string = 'palms';
 
   private patches: Record<SfxPatchKey, SfxPatch> = (() => {
     try {
@@ -497,17 +466,13 @@ class SoundEngine {
         this.masterGain.gain.value = 0.95;
 
         this.sfxGain = this.ctx.createGain();
-        this.sfxGain.gain.value = this.sfxVolume;
-
-        this.musicGain = this.ctx.createGain();
-        this.musicGain.gain.value = this.musicVolume;
+        this.sfxGain.gain.value = this.sfxEnabled ? this.sfxVolume : 0;
 
         this.analyser = this.ctx.createAnalyser();
         this.analyser.fftSize = 512;
         this.analyser.smoothingTimeConstant = 0.75;
 
         this.sfxGain.connect(this.masterGain);
-        this.musicGain.connect(this.masterGain);
         this.masterGain.connect(this.analyser);
         this.analyser.connect(this.ctx.destination);
 
@@ -549,6 +514,32 @@ class SoundEngine {
     return this.muted;
   }
 
+  public isSfxEnabled(): boolean {
+    return this.sfxEnabled;
+  }
+
+  public setSfxEnabled(enabled: boolean) {
+    this.sfxEnabled = enabled;
+    if (this.sfxGain && this.ctx) {
+      this.sfxGain.gain.setTargetAtTime(
+        enabled ? this.sfxVolume : 0,
+        this.ctx.currentTime,
+        0.015
+      );
+    }
+    if (!enabled) {
+      for (const v of this.activeVoices) {
+        v.stop();
+      }
+      this.activeVoices = [];
+    }
+    try {
+      localStorage.setItem('sonic_velocity_sfx_enabled_v1', String(enabled));
+    } catch {
+      // ignore
+    }
+  }
+
   public getSfxVolume(): number {
     return this.sfxVolume;
   }
@@ -556,99 +547,16 @@ class SoundEngine {
   public setSfxVolume(vol: number) {
     this.sfxVolume = Math.max(0, Math.min(1, vol));
     if (this.sfxGain && this.ctx) {
-      this.sfxGain.gain.setTargetAtTime(this.sfxVolume, this.ctx.currentTime, 0.02);
+      this.sfxGain.gain.setTargetAtTime(
+        this.sfxEnabled ? this.sfxVolume : 0,
+        this.ctx.currentTime,
+        0.02
+      );
     }
     try {
       localStorage.setItem(AUDIO_STORAGE_KEYS.SFX_VOL, String(this.sfxVolume));
     } catch {
       // ignore
-    }
-  }
-
-  public getMusicVolume(): number {
-    return this.musicVolume;
-  }
-
-  public setMusicVolume(vol: number) {
-    this.musicVolume = Math.max(0, Math.min(1, vol));
-    if (this.musicGain && this.ctx) {
-      this.musicGain.gain.setTargetAtTime(this.musicVolume, this.ctx.currentTime, 0.03);
-    }
-    try {
-      localStorage.setItem(AUDIO_STORAGE_KEYS.MUSIC_VOL, String(this.musicVolume));
-    } catch {
-      // ignore
-    }
-  }
-
-  public isMusicPlaying(): boolean {
-    return this.musicTimer !== null;
-  }
-
-  public startMusic(theme: string = 'palms') {
-    this.musicTheme = ZONE_MELODIES[theme] ? theme : theme === 'chemical' ? 'chemicalplant' : theme === 'marble' || theme === 'sanctuary' ? 'palms' : 'palms';
-    if (this.musicTimer !== null) return;
-    this.musicStep = 0;
-    const playStep = () => {
-      if (this.muted || this.musicVolume <= 0.01) return;
-      const ctx = this.getContext();
-      if (!ctx || !this.musicGain) return;
-      const pattern = ZONE_MELODIES[this.musicTheme] || ZONE_MELODIES.palms;
-      const idx = this.musicStep % pattern.lead.length;
-      const leadFreq = pattern.lead[idx];
-      const bassFreq = pattern.bass[idx];
-      const now = ctx.currentTime;
-      const stepSec = (pattern.tempoMs / 1000) * 0.85;
-
-      if (leadFreq > 0) {
-        const osc = ctx.createOscillator();
-        const g = ctx.createGain();
-        osc.type = 'square';
-        osc.frequency.setValueAtTime(leadFreq, now);
-        g.gain.setValueAtTime(0.001, now);
-        g.gain.linearRampToValueAtTime(0.08, now + 0.01);
-        g.gain.exponentialRampToValueAtTime(0.001, now + stepSec);
-        osc.connect(g);
-        g.connect(this.musicGain);
-        osc.start(now);
-        osc.stop(now + stepSec + 0.01);
-      }
-
-      if (bassFreq > 0) {
-        const bOsc = ctx.createOscillator();
-        const bg = ctx.createGain();
-        bOsc.type = 'triangle';
-        bOsc.frequency.setValueAtTime(bassFreq, now);
-        bg.gain.setValueAtTime(0.001, now);
-        bg.gain.linearRampToValueAtTime(0.11, now + 0.008);
-        bg.gain.exponentialRampToValueAtTime(0.001, now + stepSec * 0.95);
-        bOsc.connect(bg);
-        bg.connect(this.musicGain);
-        bOsc.start(now);
-        bOsc.stop(now + stepSec + 0.01);
-      }
-
-      this.musicStep++;
-    };
-
-    const pattern = ZONE_MELODIES[this.musicTheme] || ZONE_MELODIES.palms;
-    this.musicTimer = window.setInterval(playStep, pattern.tempoMs);
-  }
-
-  public setMusicTheme(theme: string) {
-    const mapped = ZONE_MELODIES[theme] ? theme : theme === 'chemical' ? 'chemicalplant' : 'palms';
-    if (mapped !== this.musicTheme) {
-      const wasPlaying = this.isMusicPlaying();
-      this.stopMusic();
-      this.musicTheme = mapped;
-      if (wasPlaying) this.startMusic(mapped);
-    }
-  }
-
-  public stopMusic() {
-    if (this.musicTimer !== null) {
-      window.clearInterval(this.musicTimer);
-      this.musicTimer = null;
     }
   }
 
@@ -690,7 +598,7 @@ class SoundEngine {
     pitchMultiplier: number = 1.0,
     options?: { pan?: number; volumeScale?: number; bypassCooldown?: boolean }
   ) {
-    if (this.muted || this.sfxVolume <= 0.005) return;
+    if (this.muted || !this.sfxEnabled || this.sfxVolume <= 0.005) return;
     const perfNow = performance.now();
     const cooldown = PATCH_COOLDOWN_MS[key] ?? 18;
     if (!options?.bypassCooldown) {
@@ -951,7 +859,7 @@ class SoundEngine {
     durationMs: number = 140,
     volume: number = 0.14
   ) {
-    if (this.muted || this.sfxVolume <= 0.005) return;
+    if (this.muted || !this.sfxEnabled || this.sfxVolume <= 0.005) return;
     const ctx = this.getContext();
     const dest = this.getSfxDestination();
     if (!ctx || !dest) return;
@@ -971,6 +879,7 @@ class SoundEngine {
   }
 
   public playShieldGet() {
+    if (this.muted || !this.sfxEnabled || this.sfxVolume <= 0.005) return;
     const ctx = this.getContext();
     if (!ctx) return;
     [392.0, 493.88, 587.33, 783.99].forEach((freq, i) => {
@@ -981,6 +890,7 @@ class SoundEngine {
   }
 
   public playCheckpoint() {
+    if (this.muted || !this.sfxEnabled || this.sfxVolume <= 0.005) return;
     [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
       setTimeout(() => {
         this.playTone(freq, 'square', 110, 0.13);
@@ -989,6 +899,7 @@ class SoundEngine {
   }
 
   public playGoalPost() {
+    if (this.muted || !this.sfxEnabled || this.sfxVolume <= 0.005) return;
     [523.25, 587.33, 659.25, 783.99, 1046.5, 1318.5].forEach((freq, i) => {
       setTimeout(() => {
         this.playTone(freq, 'square', 160, 0.15);

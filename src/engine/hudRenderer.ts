@@ -1,5 +1,5 @@
 import { CHAOS_EMERALD_INFO, CHARACTER_SPECS, SUPER_EMERALD_INFO } from '../data/presets';
-import { ActiveBoss, LevelData, PlayerEntity } from '../types/engine';
+import { ActiveBoss, LevelData, PlayerEntity, VisualQuality } from '../types/engine';
 import { TILE_SIZE } from './physicsEngine';
 
 export interface InGameHudOptions {
@@ -17,6 +17,7 @@ export interface InGameHudOptions {
   compact?: boolean;
   showZoneCard?: boolean;
   hasTouchControls?: boolean;
+  visualQuality?: VisualQuality;
 }
 
 function drawRoundedRect(
@@ -65,6 +66,7 @@ export function drawInGameHud(ctx: CanvasRenderingContext2D, opts: InGameHudOpti
     compact = false,
     showZoneCard = true,
     hasTouchControls = false,
+    visualQuality = 'normal',
   } = opts;
 
   const spec = CHARACTER_SPECS[player.character];
@@ -84,9 +86,11 @@ export function drawInGameHud(ctx: CanvasRenderingContext2D, opts: InGameHudOpti
   const cardY = pad;
 
   // Drop shadow
-  ctx.fillStyle = 'rgba(4, 7, 15, 0.55)';
-  drawRoundedRect(ctx, cardX + 2, cardY + 3, cardW, cardH, 10);
-  ctx.fill();
+  if (visualQuality !== 'low') {
+    ctx.fillStyle = 'rgba(4, 7, 15, 0.55)';
+    drawRoundedRect(ctx, cardX + 2, cardY + 3, cardW, cardH, 10);
+    ctx.fill();
+  }
 
   // Frosted dark glass panel
   const bgGrad = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH);
@@ -172,8 +176,14 @@ export function drawInGameHud(ctx: CanvasRenderingContext2D, opts: InGameHudOpti
   // Contextual Status Strip below top-left card (Water O2, Shield, Gravity)
   let statusY = cardY + cardH + 7;
   if (player.inWater) {
-    const maxSec = Math.max(1, Math.round((player.maxBreathFrames ?? 1800) / 60));
-    const remSec = Math.max(0, Math.ceil((player.breathTimer ?? 1800) / 60));
+    // Subtle underwater atmospheric tint overlay
+    if (visualQuality !== 'low') {
+      ctx.fillStyle = visualQuality === 'fancy' ? 'rgba(14, 116, 144, 0.14)' : 'rgba(14, 116, 144, 0.10)';
+      ctx.fillRect(0, 0, viewWidth, viewHeight);
+    }
+
+    const maxSec = Math.max(1, Math.round((player.maxBreathFrames ?? 900) / 30));
+    const remSec = Math.max(0, Math.ceil((player.breathTimer ?? 900) / 30));
     const ratio = Math.max(0, Math.min(1, remSec / maxSec));
     const urgent = remSec <= 8;
     const blink = urgent && Math.floor(globalTick / 10) % 2 === 0;
@@ -198,6 +208,17 @@ export function drawInGameHud(ctx: CanvasRenderingContext2D, opts: InGameHudOpti
     ctx.fillStyle = urgent ? '#F43F5E' : '#38BDF8';
     ctx.fillRect(barX, statusY + 7, barW * ratio, 7);
     statusY += 27;
+
+    if (remSec <= 5 && player.shield !== 'bubble' && !player.isSuper) {
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.font = `900 ${compact ? 22 : 28}px "JetBrains Mono", monospace`;
+      ctx.fillStyle = 'rgba(9, 13, 25, 0.65)';
+      ctx.fillText(String(remSec), viewWidth / 2 + 2, 56 + 2);
+      ctx.fillStyle = blink ? '#FB7185' : '#BAE6FD';
+      ctx.fillText(String(remSec), viewWidth / 2, 56);
+      ctx.restore();
+    }
   }
 
   if ((player.gravityDir ?? 1) === -1) {

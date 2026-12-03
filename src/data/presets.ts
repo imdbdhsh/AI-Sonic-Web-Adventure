@@ -67,7 +67,7 @@ export const CHARACTER_SPECS: Record<CharacterId, CharacterPhysicsSpec> = {
     tagline: 'Twin-Tail Propeller Flight & Golden Flicky Army',
     abilityName: 'Propeller Flight & Super Flicky Drones',
     abilityDetails:
-      'Press Jump while airborne to engage twin-tail helicopter flight and press or hold Jump to climb over cliffs. Super/Hyper Tails has uncapped Hyper speed and 4 Golden Flickies that attack nearby enemies!',
+      'Press Jump while airborne to engage twin-tail helicopter flight and press or hold Jump to climb over cliffs. Hyper Tails commands 3 Super Flickies that chase enemies and bosses!',
     acc: 0.088,
     dec: 0.48,
     frc: 0.065,
@@ -81,7 +81,7 @@ export const CHARACTER_SPECS: Record<CharacterId, CharacterPhysicsSpec> = {
     secondaryColor: '#FFFFFF',
     accentColor: '#EF4444',
     eyeColor: '#38BDF8',
-    superColor: '#FDE047',
+    superColor: '#FACC15',
   },
   knuckles: {
     id: 'knuckles',
@@ -106,7 +106,7 @@ export const CHARACTER_SPECS: Record<CharacterId, CharacterPhysicsSpec> = {
     secondaryColor: '#FDE68A',
     accentColor: '#FACC15',
     eyeColor: '#A855F7',
-    superColor: '#F472B6',
+    superColor: '#FACC15',
   },
   mighty: {
     id: 'mighty',
@@ -131,7 +131,7 @@ export const CHARACTER_SPECS: Record<CharacterId, CharacterPhysicsSpec> = {
     secondaryColor: '#FDE68A',
     accentColor: '#1E293B',
     eyeColor: '#0F172A',
-    superColor: '#FDE047',
+    superColor: '#FACC15',
   },
   ray: {
     id: 'ray',
@@ -156,7 +156,7 @@ export const CHARACTER_SPECS: Record<CharacterId, CharacterPhysicsSpec> = {
     secondaryColor: '#FEF08A',
     accentColor: '#2563EB',
     eyeColor: '#D97706',
-    superColor: '#FEF9C3',
+    superColor: '#FACC15',
   },
 };
 

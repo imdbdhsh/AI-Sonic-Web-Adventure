@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Download,
   Edit3,
-  Music,
+  Maximize2,
+  Minimize2,
   Pause,
   Play,
   RotateCcw,
+  Settings,
   Smartphone,
   Sparkles,
   SplitSquareHorizontal,
@@ -13,6 +15,8 @@ import {
   Trophy,
   Upload,
   Volume2,
+  VolumeX,
+  Zap,
 } from 'lucide-react';
 import { soundFX } from '../audio/soundEngine';
 import {
@@ -32,15 +36,21 @@ import {
 } from '../engine/physicsEngine';
 import { renderViewport } from '../engine/renderer';
 import {
+  ActiveBadnik,
+  ActiveBoss,
+  BadnikProjectile,
   CharacterId,
   ControlInputState,
   LevelCheckpointSession,
   LevelData,
   MultiplayerMode,
+  ParticleFX,
   PlayerEntity,
+  ScatteredRing,
   SplitOrientation,
   TilesetConfig,
   TileType,
+  VisualQuality,
 } from '../types/engine';
 import { VirtualControlsOverlay } from './VirtualControlsOverlay';
 
@@ -71,6 +81,22 @@ interface GameStageProps {
   onEnterSpecialStage: () => void;
   onExportStagePackage?: (levelId?: string) => void;
   onImportStagePackage?: (rawJsonText: string) => void;
+  isFullscreen?: boolean;
+  onEnterFullscreen?: () => void;
+  onExitFullscreen?: () => void;
+  targetFps?: 30 | 60;
+  particlesEnabled?: boolean;
+  sfxEnabled?: boolean;
+  gameSpeed?: 1 | 1.2;
+  visualQuality?: VisualQuality;
+  cameraLookAhead?: boolean;
+  crispPixels?: boolean;
+  onChangeTargetFps?: (fps: 30 | 60) => void;
+  onToggleParticles?: () => void;
+  onToggleSfx?: () => void;
+  onChangeGameSpeed?: (spd: 1 | 1.2) => void;
+  onChangeVisualQuality?: (q: VisualQuality) => void;
+  onOpenSettings?: () => void;
 }
 
 interface HudTelemetry {
@@ -140,6 +166,22 @@ export const GameStage: React.FC<GameStageProps> = ({
   onEnterSpecialStage,
   onExportStagePackage,
   onImportStagePackage,
+  isFullscreen: controlledFullscreen,
+  onEnterFullscreen,
+  onExitFullscreen,
+  targetFps = 60,
+  particlesEnabled = true,
+  sfxEnabled = true,
+  gameSpeed = 1,
+  visualQuality = 'normal',
+  cameraLookAhead = true,
+  crispPixels = false,
+  onChangeTargetFps,
+  onToggleParticles,
+  onToggleSfx,
+  onChangeGameSpeed,
+  onChangeVisualQuality,
+  onOpenSettings,
 }) => {
   const activeLevel = levels.find((l) => l.id === activeLevelId) || levels[0];
   const activeTileset =
@@ -162,7 +204,25 @@ export const GameStage: React.FC<GameStageProps> = ({
     allEmeraldsCollected && superEmeralds.every(Boolean);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const gameViewportRef = useRef<HTMLDivElement | null>(null);
   const [isPaused, setIsPaused] = useState(false);
+  const isPausedRef = useRef(isPaused);
+  isPausedRef.current = isPaused;
+  const targetFpsRef = useRef<30 | 60>(targetFps);
+  targetFpsRef.current = targetFps;
+  const particlesEnabledRef = useRef<boolean>(particlesEnabled);
+  particlesEnabledRef.current = particlesEnabled;
+  const gameSpeedRef = useRef<1 | 1.2>(gameSpeed);
+  gameSpeedRef.current = gameSpeed;
+  const visualQualityRef = useRef<VisualQuality>(visualQuality);
+  visualQualityRef.current = visualQuality;
+  const cameraLookAheadRef = useRef<boolean>(cameraLookAhead);
+  cameraLookAheadRef.current = cameraLookAhead;
+  const crispPixelsRef = useRef<boolean>(crispPixels);
+  crispPixelsRef.current = crispPixels;
+  const [localFullscreen, setLocalFullscreen] = useState(false);
+  const isFullscreen =
+    controlledFullscreen !== undefined ? controlledFullscreen : localFullscreen;
   const [restartCounter, setRestartCounter] = useState(0);
   const [showTouchControls, setShowTouchControls] = useState<boolean>(true);
 
@@ -213,13 +273,7 @@ export const GameStage: React.FC<GameStageProps> = ({
     p1GravityDir: 1,
   });
 
-  const [musicOn, setMusicOn] = useState<boolean>(() => soundFX.isMusicPlaying());
   const [sfxVol, setSfxVol] = useState<number>(() => soundFX.getSfxVolume());
-  const [musicVol, setMusicVol] = useState<number>(() => soundFX.getMusicVolume());
-
-  useEffect(() => {
-    soundFX.setMusicTheme(activeTileset.decorStyle);
-  }, [activeTileset.decorStyle]);
 
   // Live Keyboard & Gamepad Input Ref
   const keysDownRef = useRef<Set<string>>(new Set());
@@ -227,11 +281,34 @@ export const GameStage: React.FC<GameStageProps> = ({
   const prevSpecRef = useRef<{ p1: boolean; p2: boolean }>({ p1: false, p2: false });
 
   useEffect(() => {
+    const resetAllInputs = () => {
+      keysDownRef.current.clear();
+      prevJumpRef.current = { p1: false, p2: false };
+      prevSpecRef.current = { p1: false, p2: false };
+      touchInputRef.current = {
+        left: false,
+        right: false,
+        up: false,
+        down: false,
+        jump: false,
+        special: false,
+      };
+    };
+
+    const isTextTypingElement = (el: Element | null): boolean => {
+      if (!el) return false;
+      const tag = el.tagName;
+      if (tag === 'TEXTAREA') return true;
+      if (tag === 'INPUT') {
+        const type = (el as HTMLInputElement).type?.toLowerCase() || 'text';
+        return !['range', 'checkbox', 'radio', 'button', 'submit', 'reset'].includes(type);
+      }
+      return false;
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        document.activeElement?.tagName === 'INPUT' ||
-        document.activeElement?.tagName === 'SELECT'
-      ) {
+      const active = document.activeElement;
+      if (isTextTypingElement(active)) {
         return;
       }
       if (
@@ -246,6 +323,15 @@ export const GameStage: React.FC<GameStageProps> = ({
         ].includes(e.code)
       ) {
         e.preventDefault();
+        // If focus was lingering on a <select> or <button> or range slider, blur it so gameplay takes over
+        if (
+          active &&
+          (active.tagName === 'SELECT' ||
+            active.tagName === 'BUTTON' ||
+            active.tagName === 'INPUT')
+        ) {
+          (active as HTMLElement).blur();
+        }
       }
       keysDownRef.current.add(e.code);
     };
@@ -254,11 +340,24 @@ export const GameStage: React.FC<GameStageProps> = ({
       keysDownRef.current.delete(e.code);
     };
 
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        resetAllInputs();
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', resetAllInputs);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('fullscreenchange', resetAllInputs);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', resetAllInputs);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('fullscreenchange', resetAllInputs);
+      resetAllInputs();
     };
   }, []);
 
@@ -383,6 +482,7 @@ export const GameStage: React.FC<GameStageProps> = ({
       allEmeraldsCollected,
       allSuperEmeraldsCollected,
       elapsedMs: existingSession ? existingSession.elapsedMs : 0,
+      cameraLookAhead: cameraLookAheadRef.current,
     };
 
     const pollInput = (playerNum: 1 | 2): ControlInputState => {
@@ -491,104 +591,324 @@ export const GameStage: React.FC<GameStageProps> = ({
       }
     };
 
-    const loop = () => {
-      if (!isPaused) {
-        tick++;
-        const bothFinished =
-          p1.finishedTimeMs !== null &&
-          (multiplayerMode === 'single' ||
-            p2.isAI ||
-            p2.finishedTimeMs !== null ||
-            multiplayerMode === 'versus_split');
+    const PHYSICS_STEP_MS = 1000 / 30;
+    let lastFrameTime: number | null = null;
+    let lastRenderTime = 0;
+    let physicsAccumulator = 0;
+    let hasRenderedFirstFrame = false;
 
-        if (!bothFinished) {
-          stepCtx.elapsedMs += 16.67;
+    interface PlayerVisualSnap {
+      x: number;
+      y: number;
+      camX: number;
+      camY: number;
+      groundAngle: number;
+      animTimer: number;
+      flickies: Array<{ x: number; y: number; wingPhase: number }>;
+    }
+    interface WorldVisualSnap {
+      tick: number;
+      players: [PlayerVisualSnap, PlayerVisualSnap];
+      badniks: Map<string, { x: number; y: number }>;
+      bosses: Map<string, { x: number; y: number; ballSwingAngle: number }>;
+      projectiles: Map<BadnikProjectile, { x: number; y: number }>;
+      scatteredRings: Map<ScatteredRing, { x: number; y: number }>;
+      particles: Map<ParticleFX, { x: number; y: number }>;
+    }
+
+    const snapPlayer = (p: PlayerEntity): PlayerVisualSnap => ({
+      x: p.x,
+      y: p.y,
+      camX: p.camX,
+      camY: p.camY,
+      groundAngle: p.groundAngle,
+      animTimer: p.animTimer,
+      flickies: (p.superFlickies || []).map((f) => ({
+        x: f.x,
+        y: f.y,
+        wingPhase: f.wingPhase,
+      })),
+    });
+
+    const captureSnapshot = (): WorldVisualSnap => {
+      const badniks = new Map<string, { x: number; y: number }>();
+      for (const b of stepCtx.badniks) badniks.set(b.id, { x: b.x, y: b.y });
+      const bosses = new Map<string, { x: number; y: number; ballSwingAngle: number }>();
+      for (const b of stepCtx.bosses) {
+        bosses.set(b.id, { x: b.x, y: b.y, ballSwingAngle: b.ballSwingAngle });
+      }
+      const projectiles = new Map<BadnikProjectile, { x: number; y: number }>();
+      for (const pr of stepCtx.projectiles) projectiles.set(pr, { x: pr.x, y: pr.y });
+      const scatteredRings = new Map<ScatteredRing, { x: number; y: number }>();
+      for (const sr of stepCtx.scatteredRings) scatteredRings.set(sr, { x: sr.x, y: sr.y });
+      const particles = new Map<ParticleFX, { x: number; y: number }>();
+      for (const pt of stepCtx.particles) particles.set(pt, { x: pt.x, y: pt.y });
+      return {
+        tick,
+        players: [snapPlayer(p1), snapPlayer(p2)],
+        badniks,
+        bosses,
+        projectiles,
+        scatteredRings,
+        particles,
+      };
+    };
+
+    const lerpAngle = (a: number, b: number, t: number) => {
+      let diff = ((b - a + Math.PI) % (Math.PI * 2)) - Math.PI;
+      if (diff < -Math.PI) diff += Math.PI * 2;
+      return a + diff * t;
+    };
+
+    let prevSnap: WorldVisualSnap = captureSnapshot();
+
+    const runOnePhysicsStep = (): boolean => {
+      prevSnap = captureSnapshot();
+      tick++;
+      const bothFinished =
+        p1.finishedTimeMs !== null &&
+        (multiplayerMode === 'single' ||
+          p2.isAI ||
+          p2.finishedTimeMs !== null ||
+          multiplayerMode === 'versus_split');
+
+      if (!bothFinished) {
+        stepCtx.elapsedMs += PHYSICS_STEP_MS;
+      }
+
+      // Sync runtime character selection & emerald status
+      p1.character = p1Character;
+      p2.character = p2Character;
+      p2.isAI = multiplayerMode === 'solo_ai';
+      stepCtx.allEmeraldsCollected = allEmeraldsCollected;
+      stepCtx.allSuperEmeraldsCollected = allSuperEmeraldsCollected;
+      stepCtx.cameraLookAhead = cameraLookAheadRef.current;
+
+      if (manualSuperRequestRef.current) {
+        manualSuperRequestRef.current = false;
+        if (allEmeraldsCollected && p1.rings >= 50) {
+          triggerSuperTransformation(p1, stepCtx);
         }
+      }
 
-        // Sync runtime character selection & emerald status
-        p1.character = p1Character;
-        p2.character = p2Character;
-        p2.isAI = multiplayerMode === 'solo_ai';
-        stepCtx.allEmeraldsCollected = allEmeraldsCollected;
-        stepCtx.allSuperEmeraldsCollected = allSuperEmeraldsCollected;
+      const in1 = pollInput(1);
+      const in2 = pollInput(2);
 
-        if (manualSuperRequestRef.current) {
-          manualSuperRequestRef.current = false;
-          if (allEmeraldsCollected && p1.rings >= 50) {
-            triggerSuperTransformation(p1, stepCtx);
-          }
+      if (!p1.gameOverTriggered) {
+        updatePlayerPhysics(p1, in1, null, stepCtx);
+        if (multiplayerMode !== 'single') {
+          updatePlayerPhysics(p2, in2, p1, stepCtx);
         }
+        updateWorldEntities(stepCtx);
+      }
 
-        const in1 = pollInput(1);
-        const in2 = pollInput(2);
+      if (!particlesEnabledRef.current && stepCtx.particles.length > 0) {
+        stepCtx.particles = stepCtx.particles.filter(
+          (pt) => pt.type === 'score_popup'
+        );
+      }
 
-        if (!p1.gameOverTriggered) {
-          updatePlayerPhysics(p1, in1, null, stepCtx);
-          if (multiplayerMode !== 'single') {
-            updatePlayerPhysics(p2, in2, p1, stepCtx);
-          }
-          updateWorldEntities(stepCtx);
+      // Sync any lives gained (+1 per 100 rings or 1-UP monitor) or lost (-1 on death)
+      if (p1.livesDeltaThisFrame && p1.livesDeltaThisFrame !== 0) {
+        const delta = p1.livesDeltaThisFrame;
+        p1.livesDeltaThisFrame = 0;
+        const updatedLives = Math.max(0, p1.lives);
+        livesRef.current = updatedLives;
+        if (updatedLives > 0 || delta > 0) {
+          onChangeLivesRef.current(updatedLives);
         }
+      }
 
-        // Sync any lives gained (+1 per 100 rings or 1-UP monitor) or lost (-1 on death)
-        if (p1.livesDeltaThisFrame && p1.livesDeltaThisFrame !== 0) {
-          const delta = p1.livesDeltaThisFrame;
-          p1.livesDeltaThisFrame = 0;
-          const updatedLives = Math.max(0, p1.lives);
-          livesRef.current = updatedLives;
-          if (updatedLives > 0 || delta > 0) {
-            onChangeLivesRef.current(updatedLives);
-          }
+      // Persist newest checkpoint if P1 activated a new Star Post!
+      if (
+        p1.checkpointX !== lastSavedCheckpointX ||
+        p1.checkpointY !== lastSavedCheckpointY
+      ) {
+        lastSavedCheckpointX = p1.checkpointX;
+        lastSavedCheckpointY = p1.checkpointY;
+        saveSessionRef.current({
+          levelId: activeLevel.id,
+          checkpointX: p1.checkpointX,
+          checkpointY: p1.checkpointY,
+          collectedGiantRings: Array.from(collectedRingSet),
+          savedRings: p1.rings,
+          savedScore: p1.score,
+          elapsedMs: stepCtx.elapsedMs,
+        });
+      }
+
+      // Check if either player jumped into a Giant Special Stage Ring!
+      if (p1.enteredGiantRing || p2.enteredGiantRing) {
+        const ringKey = p1.collectedGiantRingKey || p2.collectedGiantRingKey;
+        if (ringKey) {
+          collectedRingSet.add(ringKey);
         }
+        p1.enteredGiantRing = false;
+        p2.enteredGiantRing = false;
+        p1.collectedGiantRingKey = null;
+        p2.collectedGiantRingKey = null;
 
-        // Persist newest checkpoint if P1 activated a new Star Post!
-        if (
-          p1.checkpointX !== lastSavedCheckpointX ||
-          p1.checkpointY !== lastSavedCheckpointY
-        ) {
-          lastSavedCheckpointX = p1.checkpointX;
-          lastSavedCheckpointY = p1.checkpointY;
-          saveSessionRef.current({
-            levelId: activeLevel.id,
-            checkpointX: p1.checkpointX,
-            checkpointY: p1.checkpointY,
-            collectedGiantRings: Array.from(collectedRingSet),
-            savedRings: p1.rings,
-            savedScore: p1.score,
-            elapsedMs: stepCtx.elapsedMs,
-          });
+        // Save checkpoint session & collected Giant Ring so this Giant Ring can NEVER be collected again!
+        saveSessionRef.current({
+          levelId: activeLevel.id,
+          checkpointX: p1.checkpointX,
+          checkpointY: p1.checkpointY,
+          collectedGiantRings: Array.from(collectedRingSet),
+          savedRings: p1.rings,
+          savedScore: p1.score,
+          elapsedMs: stepCtx.elapsedMs,
+        });
+
+        // If all 7 Chaos Emeralds AND all 7 Super Emeralds are already collected, grant +50 Rings in-place!
+        if (allSuperEmeraldsCollected) {
+          p1.rings += 40;
+        } else {
+          enterSpecialRef.current();
+          return true;
         }
+      }
 
-        // Check if either player jumped into a Giant Special Stage Ring!
-        if (p1.enteredGiantRing || p2.enteredGiantRing) {
-          const ringKey = p1.collectedGiantRingKey || p2.collectedGiantRingKey;
-          if (ringKey) {
-            collectedRingSet.add(ringKey);
-          }
-          p1.enteredGiantRing = false;
-          p2.enteredGiantRing = false;
-          p1.collectedGiantRingKey = null;
-          p2.collectedGiantRingKey = null;
+      return false;
+    };
 
-          // Save checkpoint session & collected Giant Ring so this Giant Ring can NEVER be collected again!
-          saveSessionRef.current({
-            levelId: activeLevel.id,
-            checkpointX: p1.checkpointX,
-            checkpointY: p1.checkpointY,
-            collectedGiantRings: Array.from(collectedRingSet),
-            savedRings: p1.rings,
-            savedScore: p1.score,
-            elapsedMs: stepCtx.elapsedMs,
-          });
+    const interpolatePlayer = (p: PlayerEntity, prev: PlayerVisualSnap, alpha: number): PlayerEntity => {
+      if (Math.hypot(p.x - prev.x, p.y - prev.y) > 96) {
+        return p;
+      }
+      const flickies =
+        p.superFlickies && prev.flickies.length === p.superFlickies.length
+          ? p.superFlickies.map((f, idx) => {
+              const pf = prev.flickies[idx];
+              if (Math.hypot(f.x - pf.x, f.y - pf.y) > 96) return f;
+              return {
+                ...f,
+                x: pf.x + (f.x - pf.x) * alpha,
+                y: pf.y + (f.y - pf.y) * alpha,
+                wingPhase: pf.wingPhase + (f.wingPhase - pf.wingPhase) * alpha,
+              };
+            })
+          : p.superFlickies;
+      return {
+        ...p,
+        x: prev.x + (p.x - prev.x) * alpha,
+        y: prev.y + (p.y - prev.y) * alpha,
+        camX: prev.camX + (p.camX - prev.camX) * alpha,
+        camY: prev.camY + (p.camY - prev.camY) * alpha,
+        groundAngle: lerpAngle(prev.groundAngle, p.groundAngle, alpha),
+        animTimer: prev.animTimer + (p.animTimer - prev.animTimer) * alpha,
+        superFlickies: flickies,
+      };
+    };
 
-          // If all 7 Chaos Emeralds AND all 7 Super Emeralds are already collected, grant +50 Rings in-place!
-          if (allSuperEmeraldsCollected) {
-            p1.rings += 40;
-          } else {
-            enterSpecialRef.current();
-            return;
-          }
-        }
+    const loop = (now: number) => {
+      if (lastFrameTime === null) {
+        lastFrameTime = now;
+        lastRenderTime = now;
+      }
+
+      if (isPausedRef.current) {
+        lastFrameTime = now;
+        lastRenderTime = now;
+        animId = requestAnimationFrame(loop);
+        return;
+      }
+
+      const rawDt = Math.max(0, Math.min(100, now - lastFrameTime));
+      lastFrameTime = now;
+      physicsAccumulator = Math.min(100, physicsAccumulator + rawDt);
+
+      const stepPeriodMs = PHYSICS_STEP_MS / gameSpeedRef.current;
+      let steps = 0;
+      let didStep = false;
+      while (physicsAccumulator >= stepPeriodMs && steps < 4) {
+        physicsAccumulator -= stepPeriodMs;
+        steps++;
+        didStep = true;
+        const warped = runOnePhysicsStep();
+        if (warped) return;
+      }
+
+      if (!hasRenderedFirstFrame && !didStep) {
+        physicsAccumulator = 0;
+        const warped = runOnePhysicsStep();
+        if (warped) return;
+      }
+
+      const targetIntervalMs = 1000 / targetFpsRef.current;
+      const shouldRender =
+        !hasRenderedFirstFrame || now - lastRenderTime >= targetIntervalMs - 1.5;
+
+      if (shouldRender) {
+        hasRenderedFirstFrame = true;
+        lastRenderTime = now;
+
+        const useVisualInterp = targetFpsRef.current === 60;
+        const alpha = useVisualInterp
+          ? Math.max(0, Math.min(1, physicsAccumulator / stepPeriodMs))
+          : 1;
+        const renderTick = useVisualInterp
+          ? prevSnap.tick + alpha * (tick - prevSnap.tick)
+          : tick;
+
+        const rP1 =
+          useVisualInterp && alpha < 0.99
+            ? interpolatePlayer(p1, prevSnap.players[0], alpha)
+            : p1;
+        const rP2 =
+          useVisualInterp && alpha < 0.99
+            ? interpolatePlayer(p2, prevSnap.players[1], alpha)
+            : p2;
+
+        const rBadniks: ActiveBadnik[] =
+          useVisualInterp && alpha < 0.99
+            ? stepCtx.badniks.map((b) => {
+                const pb = prevSnap.badniks.get(b.id);
+                if (!pb || Math.hypot(b.x - pb.x, b.y - pb.y) > 96) return b;
+                return { ...b, x: pb.x + (b.x - pb.x) * alpha, y: pb.y + (b.y - pb.y) * alpha };
+              })
+            : stepCtx.badniks;
+
+        const rBosses: ActiveBoss[] =
+          useVisualInterp && alpha < 0.99
+            ? stepCtx.bosses.map((b) => {
+                const pb = prevSnap.bosses.get(b.id);
+                if (!pb || Math.hypot(b.x - pb.x, b.y - pb.y) > 96) return b;
+                return {
+                  ...b,
+                  x: pb.x + (b.x - pb.x) * alpha,
+                  y: pb.y + (b.y - pb.y) * alpha,
+                  ballSwingAngle:
+                    pb.ballSwingAngle + (b.ballSwingAngle - pb.ballSwingAngle) * alpha,
+                };
+              })
+            : stepCtx.bosses;
+
+        const rProjectiles: BadnikProjectile[] =
+          useVisualInterp && alpha < 0.99
+            ? stepCtx.projectiles.map((pr) => {
+                const pp = prevSnap.projectiles.get(pr);
+                if (!pp) return pr;
+                return { ...pr, x: pp.x + (pr.x - pp.x) * alpha, y: pp.y + (pr.y - pp.y) * alpha };
+              })
+            : stepCtx.projectiles;
+
+        const rScattered: ScatteredRing[] =
+          useVisualInterp && alpha < 0.99
+            ? stepCtx.scatteredRings.map((sr) => {
+                const ps = prevSnap.scatteredRings.get(sr);
+                if (!ps) return sr;
+                return { ...sr, x: ps.x + (sr.x - ps.x) * alpha, y: ps.y + (sr.y - ps.y) * alpha };
+              })
+            : stepCtx.scatteredRings;
+
+        const rParticles: ParticleFX[] =
+          useVisualInterp && alpha < 0.99
+            ? stepCtx.particles.map((pt) => {
+                const pp = prevSnap.particles.get(pt);
+                if (!pp) return pt;
+                return { ...pt, x: pp.x + (pt.x - pp.x) * alpha, y: pp.y + (pt.y - pp.y) * alpha };
+              })
+            : stepCtx.particles;
 
         // Render Viewport(s)
         const canvas = canvasRef.current;
@@ -598,26 +918,28 @@ export const GameStage: React.FC<GameStageProps> = ({
             const w = canvas.width;
             const h = canvas.height;
             ctx.clearRect(0, 0, w, h);
+            ctx.imageSmoothingEnabled = !crispPixelsRef.current;
+            const vq = visualQualityRef.current;
             const playersList: PlayerEntity[] =
-              multiplayerMode === 'single' ? [p1] : [p1, p2];
+              multiplayerMode === 'single' ? [rP1] : [rP1, rP2];
 
             const isSplit =
               multiplayerMode === 'coop_split' || multiplayerMode === 'versus_split';
 
             const activeBoss =
-              stepCtx.bosses.find((b) => b.alive && b.engaged) ||
-              stepCtx.bosses.find((b) => b.alive) ||
+              rBosses.find((b) => b.alive && b.engaged) ||
+              rBosses.find((b) => b.alive) ||
               null;
 
             if (!isSplit) {
-              let camX = p1.camX;
-              let camY = p1.camY;
+              let camX = rP1.camX;
+              let camY = rP1.camY;
               if (
                 multiplayerMode === 'coop_shared' &&
-                Math.hypot(p1.x - p2.x, p1.y - p2.y) < 480
+                Math.hypot(rP1.x - rP2.x, rP1.y - rP2.y) < 480
               ) {
-                camX = (p1.camX + p2.camX) / 2;
-                camY = (p1.camY + p2.camY) / 2;
+                camX = (rP1.camX + rP2.camX) / 2;
+                camY = (rP1.camY + rP2.camY) / 2;
               }
               renderViewport(
                 ctx,
@@ -629,16 +951,19 @@ export const GameStage: React.FC<GameStageProps> = ({
                 workingGrid,
                 activeTileset,
                 playersList,
-                stepCtx.badniks,
-                stepCtx.bosses,
-                stepCtx.projectiles,
-                stepCtx.scatteredRings,
-                stepCtx.particles,
-                tick,
+                rBadniks,
+                rBosses,
+                rProjectiles,
+                rScattered,
+                rParticles,
+                renderTick,
                 false,
                 stepCtx.hazards,
                 false,
-                stepCtx.gimmicks
+                stepCtx.gimmicks,
+                undefined,
+                particlesEnabledRef.current,
+                vq
               );
               drawInGameHud(ctx, {
                 viewWidth: w,
@@ -652,6 +977,7 @@ export const GameStage: React.FC<GameStageProps> = ({
                 superEmeralds: superEmRef.current,
                 activeBoss,
                 hasTouchControls: showTouchRef.current,
+                visualQuality: vq,
               });
             } else if (splitOrientation === 'horizontal') {
               const halfH = Math.floor(h / 2);
@@ -664,28 +990,31 @@ export const GameStage: React.FC<GameStageProps> = ({
                 ctx,
                 w,
                 halfH,
-                p1.camX,
-                p1.camY,
+                rP1.camX,
+                rP1.camY,
                 activeLevel,
                 workingGrid,
                 activeTileset,
                 playersList,
-                stepCtx.badniks,
-                stepCtx.bosses,
-                stepCtx.projectiles,
-                stepCtx.scatteredRings,
-                stepCtx.particles,
-                tick,
+                rBadniks,
+                rBosses,
+                rProjectiles,
+                rScattered,
+                rParticles,
+                renderTick,
                 false,
                 stepCtx.hazards,
                 false,
-                stepCtx.gimmicks
+                stepCtx.gimmicks,
+                undefined,
+                particlesEnabledRef.current,
+                vq
               );
               drawInGameHud(ctx, {
                 viewWidth: w,
                 viewHeight: halfH,
-                player: p1,
-                partner: p2,
+                player: rP1,
+                partner: rP2,
                 level: activeLevel,
                 elapsedMs: stepCtx.elapsedMs,
                 globalTick: tick,
@@ -694,6 +1023,7 @@ export const GameStage: React.FC<GameStageProps> = ({
                 activeBoss,
                 playerLabel: 'P1',
                 compact: true,
+                visualQuality: vq,
               });
               ctx.restore();
 
@@ -706,28 +1036,31 @@ export const GameStage: React.FC<GameStageProps> = ({
                 ctx,
                 w,
                 halfH,
-                p2.camX,
-                p2.camY,
+                rP2.camX,
+                rP2.camY,
                 activeLevel,
                 workingGrid,
                 activeTileset,
                 playersList,
-                stepCtx.badniks,
-                stepCtx.bosses,
-                stepCtx.projectiles,
-                stepCtx.scatteredRings,
-                stepCtx.particles,
-                tick,
+                rBadniks,
+                rBosses,
+                rProjectiles,
+                rScattered,
+                rParticles,
+                renderTick,
                 false,
                 stepCtx.hazards,
                 false,
-                stepCtx.gimmicks
+                stepCtx.gimmicks,
+                undefined,
+                particlesEnabledRef.current,
+                vq
               );
               drawInGameHud(ctx, {
                 viewWidth: w,
                 viewHeight: halfH,
-                player: p2,
-                partner: p1,
+                player: rP2,
+                partner: rP1,
                 level: activeLevel,
                 elapsedMs: stepCtx.elapsedMs,
                 globalTick: tick,
@@ -736,6 +1069,7 @@ export const GameStage: React.FC<GameStageProps> = ({
                 activeBoss,
                 playerLabel: 'P2',
                 compact: true,
+                visualQuality: vq,
               });
               ctx.restore();
 
@@ -754,28 +1088,31 @@ export const GameStage: React.FC<GameStageProps> = ({
                 ctx,
                 halfW,
                 h,
-                p1.camX,
-                p1.camY,
+                rP1.camX,
+                rP1.camY,
                 activeLevel,
                 workingGrid,
                 activeTileset,
                 playersList,
-                stepCtx.badniks,
-                stepCtx.bosses,
-                stepCtx.projectiles,
-                stepCtx.scatteredRings,
-                stepCtx.particles,
-                tick,
+                rBadniks,
+                rBosses,
+                rProjectiles,
+                rScattered,
+                rParticles,
+                renderTick,
                 false,
                 stepCtx.hazards,
                 false,
-                stepCtx.gimmicks
+                stepCtx.gimmicks,
+                undefined,
+                particlesEnabledRef.current,
+                vq
               );
               drawInGameHud(ctx, {
                 viewWidth: halfW,
                 viewHeight: h,
-                player: p1,
-                partner: p2,
+                player: rP1,
+                partner: rP2,
                 level: activeLevel,
                 elapsedMs: stepCtx.elapsedMs,
                 globalTick: tick,
@@ -784,6 +1121,7 @@ export const GameStage: React.FC<GameStageProps> = ({
                 activeBoss,
                 playerLabel: 'P1',
                 compact: true,
+                visualQuality: vq,
               });
               ctx.restore();
 
@@ -796,28 +1134,31 @@ export const GameStage: React.FC<GameStageProps> = ({
                 ctx,
                 halfW,
                 h,
-                p2.camX,
-                p2.camY,
+                rP2.camX,
+                rP2.camY,
                 activeLevel,
                 workingGrid,
                 activeTileset,
                 playersList,
-                stepCtx.badniks,
-                stepCtx.bosses,
-                stepCtx.projectiles,
-                stepCtx.scatteredRings,
-                stepCtx.particles,
-                tick,
+                rBadniks,
+                rBosses,
+                rProjectiles,
+                rScattered,
+                rParticles,
+                renderTick,
                 false,
                 stepCtx.hazards,
                 false,
-                stepCtx.gimmicks
+                stepCtx.gimmicks,
+                undefined,
+                particlesEnabledRef.current,
+                vq
               );
               drawInGameHud(ctx, {
                 viewWidth: halfW,
                 viewHeight: h,
-                player: p2,
-                partner: p1,
+                player: rP2,
+                partner: rP1,
                 level: activeLevel,
                 elapsedMs: stepCtx.elapsedMs,
                 globalTick: tick,
@@ -826,6 +1167,7 @@ export const GameStage: React.FC<GameStageProps> = ({
                 activeBoss,
                 playerLabel: 'P2',
                 compact: true,
+                visualQuality: vq,
               });
               ctx.restore();
 
@@ -836,9 +1178,10 @@ export const GameStage: React.FC<GameStageProps> = ({
             }
           }
         }
+        }
 
-        // Update React HUD every 4 frames (~15Hz)
-        if (tick % 4 === 0) {
+        // Update React HUD every ~4 physics ticks
+        if (didStep && (tick % 4 === 0 || steps > 1)) {
           const levelTotalPx = Math.max(1, (activeLevel.width - 12) * TILE_SIZE);
           const p1Prog = Math.min(100, Math.max(0, Math.round((p1.x / levelTotalPx) * 100)));
           const p2Prog = Math.min(100, Math.max(0, Math.round((p2.x / levelTotalPx) * 100)));
@@ -892,11 +1235,10 @@ export const GameStage: React.FC<GameStageProps> = ({
             gameOver: Boolean(p1.gameOverTriggered || p1.lives <= 0),
             winnerLabel,
             p1InWater: Boolean(p1.inWater),
-            p1BreathSec: Math.max(0, Math.ceil((p1.breathTimer ?? 1800) / 60)),
+            p1BreathSec: Math.max(0, Math.ceil((p1.breathTimer ?? 900) / 30)),
             p1GravityDir: p1.gravityDir ?? 1,
           });
         }
-      }
       animId = requestAnimationFrame(loop);
     };
 
@@ -911,7 +1253,6 @@ export const GameStage: React.FC<GameStageProps> = ({
     splitOrientation,
     allEmeraldsCollected,
     allSuperEmeraldsCollected,
-    isPaused,
     restartCounter,
   ]);
 
@@ -947,6 +1288,60 @@ export const GameStage: React.FC<GameStageProps> = ({
       }
     }
   }, [noCheatsMode, activeLevel.id, normalLevels, onClearCheckpointSession, onSelectLevel]);
+
+  const enterFullscreen = useCallback(async () => {
+    if (onEnterFullscreen) {
+      onEnterFullscreen();
+      return;
+    }
+    setLocalFullscreen(true);
+    const el = document.documentElement;
+    if (el && typeof el.requestFullscreen === 'function' && !document.fullscreenElement) {
+      try {
+        await el.requestFullscreen();
+      } catch {
+        // CSS fixed fullscreen fallback remains active in restricted iframes
+      }
+    }
+  }, [onEnterFullscreen]);
+
+  const exitFullscreen = useCallback(async () => {
+    if (onExitFullscreen) {
+      onExitFullscreen();
+      return;
+    }
+    setLocalFullscreen(false);
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        // Ignore browser fullscreen exit failures
+      }
+    }
+  }, [onExitFullscreen]);
+
+  useEffect(() => {
+    if (controlledFullscreen !== undefined) return;
+    const onFsChange = () => {
+      const active = Boolean(document.fullscreenElement);
+      if (!active && document.fullscreenEnabled) {
+        setLocalFullscreen((prev) => (prev ? false : prev));
+      } else if (active) {
+        setLocalFullscreen(true);
+      }
+    };
+    const onEscKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && localFullscreen && !document.fullscreenElement) {
+        setLocalFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('keydown', onEscKey);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onEscKey);
+    };
+  }, [controlledFullscreen, localFullscreen]);
 
   return (
     <div className="max-w-[1420px] mx-auto px-6 py-5 space-y-4">
@@ -993,6 +1388,7 @@ export const GameStage: React.FC<GameStageProps> = ({
                 value={activeLevel.id}
                 onChange={(e) => {
                   onSelectLevel(e.target.value);
+                  e.currentTarget.blur();
                 }}
                 className="mt-0.5 px-3 py-1.5 text-xs font-semibold bg-[#0B0F19] border border-slate-800 rounded-lg text-white focus:outline-none focus:border-blue-500 cursor-pointer"
               >
@@ -1109,27 +1505,6 @@ export const GameStage: React.FC<GameStageProps> = ({
             </button>
           )}
 
-          <button
-            onClick={() => {
-              if (soundFX.isMusicPlaying()) {
-                soundFX.stopMusic();
-                setMusicOn(false);
-              } else {
-                soundFX.startMusic(activeTileset.decorStyle);
-                setMusicOn(true);
-              }
-            }}
-            className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-              musicOn
-                ? 'bg-emerald-600/25 border-emerald-500 text-emerald-300'
-                : 'bg-[#0B0F19] border-slate-800 text-slate-300 hover:text-white'
-            }`}
-            title="Toggle 16-Bit Zone Background Music"
-          >
-            <Music className="w-3.5 h-3.5" />
-            <span>{musicOn ? 'BGM: ON' : 'BGM: OFF'}</span>
-          </button>
-
           <div className="hidden xl:flex items-center gap-2 bg-[#0B0F19] px-2.5 py-1.5 rounded-lg border border-slate-800 text-[11px] text-slate-400">
             <Volume2 className="w-3.5 h-3.5 text-blue-400" />
             <span>SFX</span>
@@ -1144,21 +1519,8 @@ export const GameStage: React.FC<GameStageProps> = ({
                 setSfxVol(v);
                 soundFX.setSfxVolume(v);
               }}
-              className="w-14 accent-blue-500 cursor-pointer"
-            />
-            <span>BGM</span>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={musicVol}
-              onChange={(e) => {
-                const v = parseFloat(e.target.value);
-                setMusicVol(v);
-                soundFX.setMusicVolume(v);
-              }}
-              className="w-14 accent-emerald-500 cursor-pointer"
+              onPointerUp={(e) => e.currentTarget.blur()}
+              className="w-16 accent-blue-500 cursor-pointer"
             />
           </div>
 
@@ -1175,6 +1537,96 @@ export const GameStage: React.FC<GameStageProps> = ({
             <span>In-Screen Joystick</span>
           </button>
 
+          {onChangeTargetFps && (
+            <button
+              type="button"
+              onClick={() => onChangeTargetFps(targetFps === 60 ? 30 : 60)}
+              className={`flex items-center gap-1 px-2.5 py-2 text-xs font-bold rounded-lg border transition-colors cursor-pointer ${
+                targetFps === 30
+                  ? 'bg-amber-600/25 border-amber-500 text-amber-200'
+                  : 'bg-[#0B0F19] border-slate-800 text-slate-200 hover:border-blue-500/60'
+              }`}
+              title="Toggle 30 FPS / 60 FPS Frame Rate"
+            >
+              <span>{targetFps} FPS</span>
+            </button>
+          )}
+
+          {onChangeGameSpeed && (
+            <button
+              type="button"
+              onClick={() => onChangeGameSpeed(gameSpeed === 1 ? 1.2 : 1)}
+              className={`flex items-center gap-1 px-2.5 py-2 text-xs font-bold rounded-lg border transition-colors cursor-pointer ${
+                gameSpeed === 1.2
+                  ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200'
+                  : 'bg-[#0B0F19] border-slate-800 text-slate-200 hover:border-cyan-500/60'
+              }`}
+              title="Toggle 1.0x Normal / 1.2x Fast Game Speed"
+            >
+              <Zap className="w-3.5 h-3.5 text-cyan-400" />
+              <span>{gameSpeed === 1.2 ? '1.2x' : '1.0x'}</span>
+            </button>
+          )}
+
+          {onToggleParticles && (
+            <button
+              type="button"
+              onClick={onToggleParticles}
+              className={`flex items-center gap-1 px-2.5 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                particlesEnabled
+                  ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-300'
+                  : 'bg-[#0B0F19] border-slate-800 text-slate-400 hover:text-white'
+              }`}
+              title="Toggle Visual Particles"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Particles: {particlesEnabled ? 'ON' : 'OFF'}</span>
+            </button>
+          )}
+
+          {onToggleSfx && (
+            <button
+              type="button"
+              onClick={onToggleSfx}
+              className={`flex items-center gap-1 px-2.5 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                sfxEnabled
+                  ? 'bg-blue-600/20 border-blue-500/50 text-blue-300'
+                  : 'bg-rose-600/20 border-rose-500/50 text-rose-300'
+              }`}
+              title="Toggle Sound Effects (SFX)"
+            >
+              {sfxEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+              <span>SFX: {sfxEnabled ? 'ON' : 'OFF'}</span>
+            </button>
+          )}
+
+          {onChangeVisualQuality && (
+            <button
+              type="button"
+              onClick={() => {
+                const order: VisualQuality[] = ['low', 'normal', 'high', 'fancy'];
+                const next = order[(order.indexOf(visualQuality) + 1) % order.length];
+                onChangeVisualQuality(next);
+              }}
+              className="flex items-center gap-1 px-2.5 py-2 text-xs font-semibold bg-[#0B0F19] hover:bg-slate-800 text-purple-200 border border-purple-500/40 rounded-lg transition-colors cursor-pointer capitalize"
+              title="Cycle Visual Quality (Low, Normal, High, Fancy)"
+            >
+              <span>Visuals: {visualQuality}</span>
+            </button>
+          )}
+
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="flex items-center gap-1 px-2.5 py-2 text-xs font-medium bg-[#0B0F19] hover:bg-slate-800 text-slate-200 border border-slate-800 rounded-lg transition-colors cursor-pointer"
+              title="Open Options"
+            >
+              <Settings className="w-3.5 h-3.5 text-blue-400" />
+              <span className="hidden sm:inline">Options</span>
+            </button>
+          )}
+
           <button
             onClick={() => setIsPaused((p) => !p)}
             className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg transition-colors cursor-pointer"
@@ -1189,6 +1641,19 @@ export const GameStage: React.FC<GameStageProps> = ({
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Restart Act</span>
+          </button>
+
+          <button
+            onClick={isFullscreen ? exitFullscreen : enterFullscreen}
+            className={`flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+              isFullscreen
+                ? 'bg-amber-600/25 border-amber-500 text-amber-200'
+                : 'bg-blue-600/20 hover:bg-blue-600/35 border-blue-500/40 text-blue-200'
+            }`}
+            title={isFullscreen ? 'Exit Fullscreen' : 'Play in Fullscreen'}
+          >
+            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            <span>{isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}</span>
           </button>
 
           {!noCheatsMode && (
@@ -1235,21 +1700,89 @@ export const GameStage: React.FC<GameStageProps> = ({
       </div>
 
       {/* Main 60 FPS Game Canvas WITH IN-GAME HUD & IN-SCREEN CONTROLS */}
-      <div className="relative bg-[#090D16] border border-slate-800 rounded-xl overflow-hidden shadow-2xl">
+      <div
+        ref={gameViewportRef}
+        onPointerDown={() => {
+          const active = document.activeElement as HTMLElement | null;
+          if (
+            active &&
+            (active.tagName === 'SELECT' || active.tagName === 'INPUT')
+          ) {
+            active.blur();
+          }
+        }}
+        onContextMenu={(e) => e.preventDefault()}
+        style={
+          isFullscreen
+            ? { touchAction: 'none', WebkitUserSelect: 'none', userSelect: 'none' }
+            : { WebkitUserSelect: 'none', userSelect: 'none' }
+        }
+        className={
+          isFullscreen
+            ? 'fixed inset-0 z-50 bg-[#050811] flex items-center justify-center p-1 sm:p-3 overflow-hidden touch-none select-none'
+            : 'relative bg-[#090D16] border border-slate-800 rounded-xl overflow-hidden shadow-2xl select-none'
+        }
+      >
         <canvas
           ref={canvasRef}
           width={960}
           height={520}
-          className="w-full h-auto block select-none"
+          style={isFullscreen ? { touchAction: 'none' } : undefined}
+          className={
+            isFullscreen
+              ? 'w-full h-full max-w-full max-h-full object-contain block select-none touch-none rounded-lg shadow-2xl'
+              : 'w-full h-auto block select-none'
+          }
         />
+
+        {/* In-Viewport Fullscreen / Exit Fullscreen Control */}
+        {isFullscreen ? (
+          <div className="absolute top-2.5 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={exitFullscreen}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold bg-slate-950/90 hover:bg-rose-600 text-white border border-slate-600/80 hover:border-rose-400 rounded-lg shadow-xl backdrop-blur-sm transition-colors cursor-pointer"
+              title="Exit Fullscreen (Esc)"
+            >
+              <Minimize2 className="w-3.5 h-3.5" />
+              <span>Exit Fullscreen</span>
+            </button>
+            {onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold bg-slate-950/90 hover:bg-blue-600 text-slate-200 hover:text-white border border-slate-600/80 rounded-lg shadow-xl backdrop-blur-sm transition-colors cursor-pointer"
+                title="Game Options"
+              >
+                <Settings className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Options</span>
+              </button>
+            )}
+          </div>
+        ) : (
+          !showTouchControls && (
+            <button
+              type="button"
+              onClick={enterFullscreen}
+              className="absolute bottom-3 right-3 z-20 flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-bold bg-slate-950/80 hover:bg-blue-600 text-slate-200 hover:text-white border border-slate-700/80 rounded-lg shadow-lg backdrop-blur-sm transition-colors cursor-pointer"
+              title="Fullscreen Mode"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+              <span>Fullscreen</span>
+            </button>
+          )
+        )}
 
         {/* Floating Super / Hyper Transformation Trigger inside Game Viewport when ready */}
         {allEmeraldsCollected && hud.p1Rings >= 50 && !hud.p1IsSuper && (
           <button
+            type="button"
             onClick={() => {
               manualSuperRequestRef.current = true;
             }}
-            className={`absolute top-3.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-extrabold rounded-lg shadow-xl border transition-transform hover:scale-105 cursor-pointer ${
+            className={`absolute ${
+              isFullscreen ? 'top-12' : 'top-3.5'
+            } left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-extrabold rounded-lg shadow-xl border transition-transform hover:scale-105 cursor-pointer ${
               allSuperEmeraldsCollected
                 ? 'bg-sky-400/95 hover:bg-sky-300 border-white text-slate-950'
                 : 'bg-amber-400/95 hover:bg-amber-300 border-yellow-100 text-slate-950'

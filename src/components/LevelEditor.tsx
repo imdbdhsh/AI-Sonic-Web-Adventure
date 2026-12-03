@@ -17,12 +17,15 @@ import {
   Link2,
   Magnet,
   MousePointer,
+  PaintBucket,
   Palette,
+  Pipette,
   Play,
   Plus,
   Redo2,
   RotateCcw,
   RotateCw,
+  Search,
   Smartphone,
   Sparkles,
   Square,
@@ -30,6 +33,7 @@ import {
   Undo2,
   Upload,
   Waves,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -56,6 +60,7 @@ interface LevelEditorProps {
   onUpdateLevel: (updated: LevelData) => void;
   onCreateLevel: (newLevel: LevelData) => void;
   onDeleteLevel: (id: string) => void;
+  onUndoAllEditorChanges?: () => void;
   onTestPlayLevel: () => void;
   onExportStagePackage: (levelId?: string) => void;
   onImportStagePackage: (rawJsonText: string) => void;
@@ -64,11 +69,14 @@ interface LevelEditorProps {
 type EditorToolMode =
   | 'brush'
   | 'erase'
+  | 'fill'
+  | 'eyedropper'
   | 'select'
   | 'place_curve'
   | 'place_gimmick'
   | 'pan_camera'
   | 'ground_rect'
+  | 'smart_water'
   | 'stamp_hill_up'
   | 'stamp_hill_down'
   | 'stamp_ring_arc'
@@ -115,6 +123,90 @@ interface HistorySnapshot {
   gimmicks: GimmickObject[];
   p1Spawn: { x: number; y: number };
   p2Spawn: { x: number; y: number };
+}
+
+type TileLayerTag = 'fg' | 'bg';
+
+interface ClipboardTileEntry {
+  layer: TileLayerTag;
+  col: number;
+  row: number;
+  tile: TileType;
+}
+
+function makeTileSelectionId(layer: TileLayerTag, col: number, row: number): string {
+  return `tile:${layer}:${col},${row}`;
+}
+
+function parseTileSelectionId(
+  id: string
+): { layer: TileLayerTag; col: number; row: number } | null {
+  if (!id.startsWith('tile:')) return null;
+  const parts = id.split(':');
+  if (parts.length !== 3) return null;
+  const layer = parts[1] as TileLayerTag;
+  if (layer !== 'fg' && layer !== 'bg') return null;
+  const coords = parts[2].split(',');
+  if (coords.length !== 2) return null;
+  const col = Number(coords[0]);
+  const row = Number(coords[1]);
+  if (!Number.isInteger(col) || !Number.isInteger(row)) return null;
+  return { layer, col, row };
+}
+
+function getBresenhamCells(
+  c0: number,
+  r0: number,
+  c1: number,
+  r1: number
+): Array<{ col: number; row: number }> {
+  const cells: Array<{ col: number; row: number }> = [];
+  let x = c0;
+  let y = r0;
+  const dx = Math.abs(c1 - c0);
+  const dy = Math.abs(r1 - r0);
+  const sx = c0 < c1 ? 1 : -1;
+  const sy = r0 < r1 ? 1 : -1;
+  let err = dx - dy;
+  let guard = 0;
+  while (guard++ < 512) {
+    cells.push({ col: x, row: y });
+    if (x === c1 && y === r1) break;
+    const e2 = 2 * err;
+    if (e2 > -dy) {
+      err -= dy;
+      x += sx;
+    }
+    if (e2 < dx) {
+      err += dx;
+      y += sy;
+    }
+  }
+  return cells;
+}
+
+function computeBoundedTileDelta(
+  tiles: ClipboardTileEntry[],
+  dCol: number,
+  dRow: number,
+  width: number,
+  height: number
+): { effDCol: number; effDRow: number } {
+  if (tiles.length === 0) return { effDCol: dCol, effDRow: dRow };
+  let minC = Infinity;
+  let maxC = -Infinity;
+  let minR = Infinity;
+  let maxR = -Infinity;
+  for (const ot of tiles) {
+    if (ot.col < minC) minC = ot.col;
+    if (ot.col > maxC) maxC = ot.col;
+    if (ot.row < minR) minR = ot.row;
+    if (ot.row > maxR) maxR = ot.row;
+  }
+  return {
+    effDCol: Math.max(-minC, Math.min(width - 1 - maxC, dCol)),
+    effDRow: Math.max(-minR, Math.min(height - 1 - maxR, dRow)),
+  };
 }
 
 const PALETTE_ITEMS: TilePaletteItem[] = [
@@ -875,6 +967,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
   onUpdateLevel,
   onCreateLevel,
   onDeleteLevel,
+  onUndoAllEditorChanges,
   onTestPlayLevel,
   onExportStagePackage,
   onImportStagePackage,
@@ -898,17 +991,23 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
   const [fastPan, setFastPan] = useState<boolean>(false);
   const [snapSize, setSnapSize] = useState<number>(16); // 32 | 16 | 0 (Off)
   const [activeCategory, setActiveCategory] = useState<PaletteCategory>('terrain');
+  const [paletteSearch, setPaletteSearch] = useState<string>('');
   const [camX, setCamX] = useState<number>(440);
   const [camY, setCamY] = useState<number>(
     Math.max(200, (activeLevel.p1Spawn?.y || 20) * TILE_SIZE - 40)
   );
   const [showGrid, setShowGrid] = useState<boolean>(true);
+  const [confirmUndoAllLevels, setConfirmUndoAllLevels] = useState<boolean>(false);
+
+  const draftLevelRef = useRef<LevelData>(activeLevel);
+  draftLevelRef.current = activeLevel;
 
   // Selection, Marquee, Drag-Move & Clipboard State
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [clipboardObjects, setClipboardObjects] = useState<{
     curves: CurvedTerrainPiece[];
     gimmicks: GimmickObject[];
+    tiles: ClipboardTileEntry[];
   } | null>(null);
   const [marqueeBox, setMarqueeBox] = useState<{
     startX: number;
@@ -982,6 +1081,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
 
   const commitLevelUpdate = useCallback(
     (updated: LevelData, recordUndo: boolean = true) => {
+      draftLevelRef.current = updated;
       if (recordUndo) {
         pushSnapshot(updated);
       }
@@ -990,13 +1090,29 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
     [onUpdateLevel, pushSnapshot]
   );
 
+  const filterSelectionToSnapshot = useCallback((snap: HistorySnapshot, prevIds: string[]) => {
+    const curveIds = new Set(snap.curvedTiles.map((c) => c.id));
+    const gimmickIds = new Set(snap.gimmicks.map((g) => g.id));
+    return prevIds.filter((id) => {
+      const parsed = parseTileSelectionId(id);
+      if (parsed) {
+        const val =
+          parsed.layer === 'fg'
+            ? snap.grid[parsed.row]?.[parsed.col]
+            : snap.bgGrid?.[parsed.row]?.[parsed.col];
+        return val !== undefined && val !== TileType.EMPTY;
+      }
+      return curveIds.has(id) || gimmickIds.has(id);
+    });
+  }, []);
+
   const handleUndo = useCallback(() => {
     const h = historyRef.current;
     if (h.index <= 0) return;
     h.index--;
     const snap = h.stack[h.index];
     if (snap) {
-      onUpdateLevel({
+      const restored: LevelData = {
         ...activeLevel,
         grid: snap.grid.map((r) => [...r]),
         bgGrid: snap.bgGrid ? snap.bgGrid.map((r) => [...r]) : undefined,
@@ -1004,10 +1120,13 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
         gimmicks: JSON.parse(JSON.stringify(snap.gimmicks)),
         p1Spawn: { ...snap.p1Spawn },
         p2Spawn: { ...snap.p2Spawn },
-      });
+      };
+      draftLevelRef.current = restored;
+      onUpdateLevel(restored);
+      setSelectedIds((prev) => filterSelectionToSnapshot(snap, prev));
     }
     syncHistoryMeta();
-  }, [activeLevel, onUpdateLevel, syncHistoryMeta]);
+  }, [activeLevel, filterSelectionToSnapshot, onUpdateLevel, syncHistoryMeta]);
 
   const handleRedo = useCallback(() => {
     const h = historyRef.current;
@@ -1015,7 +1134,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
     h.index++;
     const snap = h.stack[h.index];
     if (snap) {
-      onUpdateLevel({
+      const restored: LevelData = {
         ...activeLevel,
         grid: snap.grid.map((r) => [...r]),
         bgGrid: snap.bgGrid ? snap.bgGrid.map((r) => [...r]) : undefined,
@@ -1023,13 +1142,42 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
         gimmicks: JSON.parse(JSON.stringify(snap.gimmicks)),
         p1Spawn: { ...snap.p1Spawn },
         p2Spawn: { ...snap.p2Spawn },
-      });
+      };
+      draftLevelRef.current = restored;
+      onUpdateLevel(restored);
+      setSelectedIds((prev) => filterSelectionToSnapshot(snap, prev));
     }
     syncHistoryMeta();
-  }, [activeLevel, onUpdateLevel, syncHistoryMeta]);
+  }, [activeLevel, filterSelectionToSnapshot, onUpdateLevel, syncHistoryMeta]);
 
   const [isDraggingPaint, setIsDraggingPaint] = useState<boolean>(false);
+  const isDraggingPaintRef = useRef<boolean>(false);
   const [isPanning, setIsPanning] = useState<boolean>(false);
+  const resizeHandleRef = useRef<
+    | {
+        active: true;
+        kind: 'gimmick_corner';
+        id: string;
+        cornerX: -1 | 1;
+        cornerY: -1 | 1;
+        origX: number;
+        origY: number;
+        origW: number;
+        origH: number;
+        moved: boolean;
+      }
+    | {
+        active: true;
+        kind: 'curve_radius';
+        id: string;
+        centerX: number;
+        centerY: number;
+        origRadius: number;
+        origRadiusY: number;
+        moved: boolean;
+      }
+    | { active: false }
+  >({ active: false });
   const [panOrigin, setPanOrigin] = useState<{ x: number; y: number; cx: number; cy: number }>({
     x: 0,
     y: 0,
@@ -1041,13 +1189,31 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
     startWorldX: number;
     startWorldY: number;
     origPositions: Map<string, { x: number; y: number }>;
+    origTiles: ClipboardTileEntry[];
+    baseFgGrid: number[][] | null;
+    baseBgGrid: number[][] | null;
+    origNonTileIds: string[];
+    origP1Spawn: { x: number; y: number };
+    origP2Spawn: { x: number; y: number };
     moved: boolean;
-  }>({ active: false, startWorldX: 0, startWorldY: 0, origPositions: new Map(), moved: false });
+  }>({
+    active: false,
+    startWorldX: 0,
+    startWorldY: 0,
+    origPositions: new Map(),
+    origTiles: [],
+    baseFgGrid: null,
+    baseBgGrid: null,
+    origNonTileIds: [],
+    origP1Spawn: { x: 4, y: 20 },
+    origP2Spawn: { x: 2, y: 20 },
+    moved: false,
+  });
 
   const [rectStart, setRectStart] = useState<{ col: number; row: number } | null>(null);
   const [hoverCell, setHoverCell] = useState<{ col: number; row: number } | null>(null);
   const [hoverWorld, setHoverWorld] = useState<{ x: number; y: number } | null>(null);
-  const lastSwipedCellRef = useRef<string | null>(null);
+  const lastSwipedCellRef = useRef<{ col: number; row: number } | null>(null);
 
   const [draftWidth, setDraftWidth] = useState<string>(String(activeLevel.width));
   const [draftHeight, setDraftHeight] = useState<string>(String(activeLevel.height));
@@ -1066,14 +1232,44 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
     [snapSize]
   );
 
-  // Selected object manipulation helpers
+  // Selected object manipulation helpers (works on Curved Tiles, Gimmicks, Loops, Rings, & Grid Tiles)
   const deleteSelectedObjects = useCallback(() => {
     if (selectedIds.length === 0) return;
     const idSet = new Set(selectedIds);
     const nextCurves = (activeLevel.curvedTiles || []).filter((c) => !idSet.has(c.id));
     const nextGimmicks = (activeLevel.gimmicks || []).filter((g) => !idSet.has(g.id));
+
+    let gridChanged = false;
+    let bgGridChanged = false;
+    let nextGrid = activeLevel.grid;
+    let nextBgGrid = activeLevel.bgGrid;
+
+    for (const id of selectedIds) {
+      const parsed = parseTileSelectionId(id);
+      if (!parsed) continue;
+      if (parsed.layer === 'fg') {
+        if (!gridChanged) {
+          nextGrid = activeLevel.grid.map((r) => [...r]);
+          gridChanged = true;
+        }
+        if (nextGrid[parsed.row] && parsed.col >= 0 && parsed.col < activeLevel.width) {
+          nextGrid[parsed.row][parsed.col] = TileType.EMPTY;
+        }
+      } else if (parsed.layer === 'bg' && activeLevel.bgGrid) {
+        if (!bgGridChanged) {
+          nextBgGrid = activeLevel.bgGrid.map((r) => [...r]);
+          bgGridChanged = true;
+        }
+        if (nextBgGrid && nextBgGrid[parsed.row] && parsed.col >= 0 && parsed.col < activeLevel.width) {
+          nextBgGrid[parsed.row][parsed.col] = TileType.EMPTY;
+        }
+      }
+    }
+
     commitLevelUpdate({
       ...activeLevel,
+      grid: nextGrid,
+      bgGrid: nextBgGrid,
       curvedTiles: nextCurves,
       gimmicks: nextGimmicks,
     });
@@ -1099,11 +1295,140 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
           newIds.push(id);
           return { ...JSON.parse(JSON.stringify(g)), id, x: g.x + offsetX, y: g.y + offsetY };
         });
+
+      const dCol = Math.round(offsetX / TILE_SIZE) || (offsetY === 0 ? 1 : 0);
+      const dRow = Math.round(offsetY / TILE_SIZE);
+      let nextGrid = activeLevel.grid;
+      let nextBgGrid = activeLevel.bgGrid;
+      let gridCloned = false;
+      let bgCloned = false;
+
+      for (const id of selectedIds) {
+        const parsed = parseTileSelectionId(id);
+        if (!parsed) continue;
+        const nc = parsed.col + dCol;
+        const nr = parsed.row + dRow;
+        if (nc < 0 || nc >= activeLevel.width || nr < 0 || nr >= activeLevel.height) continue;
+
+        if (parsed.layer === 'fg') {
+          const t = activeLevel.grid[parsed.row]?.[parsed.col];
+          if (
+            t !== undefined &&
+            t !== TileType.EMPTY &&
+            t !== TileType.SPAWN_P1 &&
+            t !== TileType.SPAWN_P2
+          ) {
+            if (!gridCloned) {
+              nextGrid = activeLevel.grid.map((r) => [...r]);
+              gridCloned = true;
+            }
+            nextGrid[nr][nc] = t;
+            newIds.push(makeTileSelectionId('fg', nc, nr));
+          }
+        } else if (activeLevel.bgGrid) {
+          const t = activeLevel.bgGrid[parsed.row]?.[parsed.col];
+          if (t !== undefined && t !== TileType.EMPTY) {
+            if (!bgCloned) {
+              nextBgGrid = activeLevel.bgGrid.map((r) => [...r]);
+              bgCloned = true;
+            }
+            if (nextBgGrid) {
+              nextBgGrid[nr][nc] = t;
+              newIds.push(makeTileSelectionId('bg', nc, nr));
+            }
+          }
+        }
+      }
+
       if (newIds.length === 0) return;
       commitLevelUpdate({
         ...activeLevel,
+        grid: nextGrid,
+        bgGrid: nextBgGrid,
         curvedTiles: [...(activeLevel.curvedTiles || []), ...extraCurves],
         gimmicks: [...(activeLevel.gimmicks || []), ...extraGimmicks],
+      });
+      setSelectedIds(newIds);
+    },
+    [activeLevel, commitLevelUpdate, selectedIds]
+  );
+
+  const nudgeSelectedObjects = useCallback(
+    (dCol: number, dRow: number) => {
+      if (selectedIds.length === 0) return;
+      const dxPx = dCol * TILE_SIZE;
+      const dyPx = dRow * TILE_SIZE;
+      const idSet = new Set(selectedIds);
+      const nextCurves = (activeLevel.curvedTiles || []).map((c) =>
+        idSet.has(c.id) ? { ...c, x: c.x + dxPx, y: c.y + dyPx } : c
+      );
+      const nextGimmicks = (activeLevel.gimmicks || []).map((g) =>
+        idSet.has(g.id) ? { ...g, x: g.x + dxPx, y: g.y + dyPx } : g
+      );
+
+      const tileEntries: ClipboardTileEntry[] = [];
+      const newIds: string[] = selectedIds.filter((id) => !id.startsWith('tile:'));
+      let nextGrid = activeLevel.grid;
+      let nextBgGrid = activeLevel.bgGrid;
+      let nextP1 = activeLevel.p1Spawn ? { ...activeLevel.p1Spawn } : { x: 4, y: 20 };
+      let nextP2 = activeLevel.p2Spawn ? { ...activeLevel.p2Spawn } : { x: 2, y: 20 };
+
+      for (const id of selectedIds) {
+        const parsed = parseTileSelectionId(id);
+        if (!parsed) continue;
+        const src =
+          parsed.layer === 'fg'
+            ? activeLevel.grid[parsed.row]?.[parsed.col]
+            : activeLevel.bgGrid?.[parsed.row]?.[parsed.col];
+        if (src !== undefined && src !== TileType.EMPTY) {
+          tileEntries.push({ layer: parsed.layer, col: parsed.col, row: parsed.row, tile: src });
+        }
+      }
+
+      if (tileEntries.length > 0) {
+        const { effDCol, effDRow } = computeBoundedTileDelta(
+          tileEntries,
+          dCol,
+          dRow,
+          activeLevel.width,
+          activeLevel.height
+        );
+        if (tileEntries.some((t) => t.layer === 'fg')) {
+          nextGrid = activeLevel.grid.map((r) => [...r]);
+          for (const ot of tileEntries) {
+            if (ot.layer === 'fg' && nextGrid[ot.row]) nextGrid[ot.row][ot.col] = TileType.EMPTY;
+          }
+        }
+        if (tileEntries.some((t) => t.layer === 'bg') && activeLevel.bgGrid) {
+          nextBgGrid = activeLevel.bgGrid.map((r) => [...r]);
+          for (const ot of tileEntries) {
+            if (ot.layer === 'bg' && nextBgGrid && nextBgGrid[ot.row]) {
+              nextBgGrid[ot.row][ot.col] = TileType.EMPTY;
+            }
+          }
+        }
+        for (const ot of tileEntries) {
+          const nc = ot.col + effDCol;
+          const nr = ot.row + effDRow;
+          if (ot.layer === 'fg') {
+            nextGrid[nr][nc] = ot.tile;
+            if (ot.tile === TileType.SPAWN_P1) nextP1 = { x: nc, y: nr };
+            if (ot.tile === TileType.SPAWN_P2) nextP2 = { x: nc, y: nr };
+          } else if (nextBgGrid) {
+            nextBgGrid[nr][nc] = ot.tile;
+          }
+          newIds.push(makeTileSelectionId(ot.layer, nc, nr));
+        }
+      }
+
+      commitLevelUpdate({
+        ...activeLevel,
+        grid: nextGrid,
+        bgGrid: nextBgGrid,
+        curvedTiles: nextCurves,
+        gimmicks: nextGimmicks,
+        p1Spawn: nextP1,
+        p2Spawn: nextP2,
       });
       setSelectedIds(newIds);
     },
@@ -1113,6 +1438,18 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
   const copySelectedToClipboard = useCallback(() => {
     if (selectedIds.length === 0) return;
     const idSet = new Set(selectedIds);
+    const copiedTiles: ClipboardTileEntry[] = [];
+    for (const id of selectedIds) {
+      const parsed = parseTileSelectionId(id);
+      if (!parsed) continue;
+      const t =
+        parsed.layer === 'fg'
+          ? activeLevel.grid[parsed.row]?.[parsed.col]
+          : activeLevel.bgGrid?.[parsed.row]?.[parsed.col];
+      if (t !== undefined && t !== TileType.EMPTY) {
+        copiedTiles.push({ layer: parsed.layer, col: parsed.col, row: parsed.row, tile: t });
+      }
+    }
     setClipboardObjects({
       curves: JSON.parse(
         JSON.stringify((activeLevel.curvedTiles || []).filter((c) => idSet.has(c.id)))
@@ -1120,6 +1457,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
       gimmicks: JSON.parse(
         JSON.stringify((activeLevel.gimmicks || []).filter((g) => idSet.has(g.id)))
       ),
+      tiles: copiedTiles,
     });
   }, [activeLevel, selectedIds]);
 
@@ -1136,9 +1474,41 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
       newIds.push(id);
       return { ...JSON.parse(JSON.stringify(g)), id, x: g.x + 48, y: g.y + 16 };
     });
+
+    let nextGrid = activeLevel.grid;
+    let nextBgGrid = activeLevel.bgGrid;
+    let gridCloned = false;
+    let bgCloned = false;
+
+    for (const ct of clipboardObjects.tiles || []) {
+      if (ct.tile === TileType.SPAWN_P1 || ct.tile === TileType.SPAWN_P2) continue;
+      const nc = ct.col + 1;
+      const nr = ct.row;
+      if (nc < 0 || nc >= activeLevel.width || nr < 0 || nr >= activeLevel.height) continue;
+      if (ct.layer === 'fg') {
+        if (!gridCloned) {
+          nextGrid = activeLevel.grid.map((r) => [...r]);
+          gridCloned = true;
+        }
+        nextGrid[nr][nc] = ct.tile;
+        newIds.push(makeTileSelectionId('fg', nc, nr));
+      } else if (activeLevel.bgGrid) {
+        if (!bgCloned) {
+          nextBgGrid = activeLevel.bgGrid.map((r) => [...r]);
+          bgCloned = true;
+        }
+        if (nextBgGrid) {
+          nextBgGrid[nr][nc] = ct.tile;
+          newIds.push(makeTileSelectionId('bg', nc, nr));
+        }
+      }
+    }
+
     if (newIds.length === 0) return;
     commitLevelUpdate({
       ...activeLevel,
+      grid: nextGrid,
+      bgGrid: nextBgGrid,
       curvedTiles: [...(activeLevel.curvedTiles || []), ...pastedCurves],
       gimmicks: [...(activeLevel.gimmicks || []), ...pastedGimmicks],
     });
@@ -1230,6 +1600,76 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
 
           const camLeft = Math.floor(s.camX - effW / 2);
           const camTop = Math.floor(s.camY - effH / 2);
+
+          // Selected Grid Tile Highlights (Loops, Rings, Blocks, Spawns, Badniks)
+          for (const selId of s.selectedIds) {
+            const parsed = parseTileSelectionId(selId);
+            if (!parsed) continue;
+            const tVal =
+              parsed.layer === 'fg'
+                ? s.activeLevel.grid[parsed.row]?.[parsed.col]
+                : s.activeLevel.bgGrid?.[parsed.row]?.[parsed.col];
+            const txPx = parsed.col * TILE_SIZE - camLeft;
+            const tyPx = parsed.row * TILE_SIZE - camTop;
+            const span = tVal === TileType.LOOP_HEAD ? TILE_SIZE * 6 : TILE_SIZE;
+            ctx.save();
+            ctx.fillStyle =
+              parsed.layer === 'bg' ? 'rgba(192, 132, 252, 0.22)' : 'rgba(34, 211, 238, 0.22)';
+            ctx.strokeStyle = parsed.layer === 'bg' ? '#C084FC' : '#22D3EE';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([4, 3]);
+            ctx.fillRect(txPx, tyPx, span, span);
+            ctx.strokeRect(txPx, tyPx, span, span);
+            ctx.restore();
+          }
+
+          // Interactive Resize Handles on Single Selected Water/Gravity Zone or Curved Tile
+          if (s.toolMode === 'select' && s.selectedIds.length === 1) {
+            const selId = s.selectedIds[0];
+            const selGim = (s.activeLevel.gimmicks || []).find((g) => g.id === selId);
+            if (selGim && (selGim.type === 'water_zone' || selGim.type === 'gravity_flip')) {
+              const hx = selGim.width / 2;
+              const hy = selGim.height / 2;
+              const corners: Array<[number, number]> = [
+                [selGim.x - hx - camLeft, selGim.y - hy - camTop],
+                [selGim.x + hx - camLeft, selGim.y - hy - camTop],
+                [selGim.x - hx - camLeft, selGim.y + hy - camTop],
+                [selGim.x + hx - camLeft, selGim.y + hy - camTop],
+              ];
+              ctx.save();
+              for (const [cx, cy] of corners) {
+                ctx.fillStyle = '#FFFFFF';
+                ctx.strokeStyle = '#0284C7';
+                ctx.lineWidth = 2;
+                ctx.fillRect(cx - 5, cy - 5, 10, 10);
+                ctx.strokeRect(cx - 5, cy - 5, 10, 10);
+              }
+              ctx.restore();
+            }
+            const selCurvePiece = (s.activeLevel.curvedTiles || []).find((c) => c.id === selId);
+            if (selCurvePiece) {
+              const rotRad = ((selCurvePiece.rotationDeg || 0) * Math.PI) / 180;
+              const handleX = selCurvePiece.x + Math.cos(rotRad) * selCurvePiece.radius - camLeft;
+              const handleY = selCurvePiece.y + Math.sin(rotRad) * selCurvePiece.radius - camTop;
+              ctx.save();
+              ctx.strokeStyle = 'rgba(34, 211, 238, 0.7)';
+              ctx.lineWidth = 1.5;
+              ctx.setLineDash([4, 3]);
+              ctx.beginPath();
+              ctx.moveTo(selCurvePiece.x - camLeft, selCurvePiece.y - camTop);
+              ctx.lineTo(handleX, handleY);
+              ctx.stroke();
+              ctx.setLineDash([]);
+              ctx.fillStyle = '#22D3EE';
+              ctx.strokeStyle = '#090D16';
+              ctx.lineWidth = 2;
+              ctx.beginPath();
+              ctx.arc(handleX, handleY, 6, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
 
           // Marquee Box Overlay
           if (s.marqueeBox) {
@@ -1366,6 +1806,49 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
               }
             }
             ctx.restore();
+          } else if (s.toolMode === 'smart_water' && s.hoverCell) {
+            const c1 = s.rectStart?.col ?? s.hoverCell.col;
+            const r1 = s.rectStart?.row ?? s.hoverCell.row;
+            const c2 = s.hoverCell.col;
+            const r2 = s.hoverCell.row;
+            const minC = Math.min(c1, c2);
+            const maxC = Math.max(c1, c2);
+            const minR = Math.min(r1, r2);
+            const maxR = Math.max(r1, r2);
+            const wxPx = minC * TILE_SIZE - camLeft;
+            const wyPx = minR * TILE_SIZE - camTop;
+            const wPx = (maxC - minC + 1) * TILE_SIZE;
+            const hPx = (maxR - minR + 1) * TILE_SIZE;
+
+            ctx.save();
+            ctx.fillStyle = 'rgba(14, 165, 233, 0.34)';
+            ctx.fillRect(wxPx, wyPx, wPx, hPx);
+
+            // Surface ripple preview along top edge
+            ctx.strokeStyle = '#67E8F9';
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            for (let x = 0; x <= wPx; x += 8) {
+              const waveY = wyPx + Math.sin(x * 0.12 + tick * 0.14) * 2.5;
+              if (x === 0) ctx.moveTo(wxPx + x, waveY);
+              else ctx.lineTo(wxPx + x, waveY);
+            }
+            ctx.stroke();
+
+            ctx.strokeStyle = '#38BDF8';
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([5, 3]);
+            ctx.strokeRect(wxPx, wyPx, wPx, hPx);
+            ctx.setLineDash([]);
+
+            ctx.font = 'bold 10px monospace';
+            ctx.fillStyle = '#E0F2FE';
+            ctx.fillText(
+              `${maxC - minC + 1}×${maxR - minR + 1} tiles (${wPx}×${hPx}px)`,
+              wxPx + 6,
+              wyPx + 15
+            );
+            ctx.restore();
           } else if (s.hoverCell && s.toolMode !== 'select' && s.toolMode !== 'pan_camera') {
             const sx = s.hoverCell.col * TILE_SIZE - camLeft;
             const sy = s.hoverCell.row * TILE_SIZE - camTop;
@@ -1451,6 +1934,52 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
         }
       }
 
+      if (e.key === 'Escape') {
+        if (selectedIds.length > 0 || rectStart) {
+          e.preventDefault();
+          setSelectedIds([]);
+          setRectStart(null);
+          setMarqueeBox(null);
+        }
+        return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const lk = e.key.toLowerCase();
+        if (lk === 'v') {
+          setToolMode('select');
+          return;
+        }
+        if (lk === 'b') {
+          setToolMode('brush');
+          return;
+        }
+        if (lk === 'e') {
+          setToolMode('erase');
+          return;
+        }
+        if (lk === 'f') {
+          setToolMode('fill');
+          return;
+        }
+        if (lk === 'i') {
+          setToolMode('eyedropper');
+          return;
+        }
+        if (lk === 'h') {
+          setToolMode('pan_camera');
+          return;
+        }
+        if (lk === 'g') {
+          setShowGrid((g) => !g);
+          return;
+        }
+        if (lk === 'm') {
+          setSnapSize((s) => (s === 32 ? 16 : s === 16 ? 0 : 32));
+          return;
+        }
+      }
+
       const step = fastPan ? 160 : 64;
       const maxW = activeLevel.width * TILE_SIZE;
       const maxH = activeLevel.height * TILE_SIZE;
@@ -1477,6 +2006,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
     duplicateSelectedObjects,
     deleteSelectedObjects,
     selectedIds.length,
+    rectStart,
   ]);
 
   const getWorldCoordsFromClientPos = (
@@ -1513,10 +2043,11 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
   };
 
   const hitTestObjectAt = (wx: number, wy: number): string | null => {
-    // Check gimmicks first (top-down order)
     const gimmicks = activeLevel.gimmicks || [];
+    // 1. Check compact/interactive gimmicks first (above zones)
     for (let i = gimmicks.length - 1; i >= 0; i--) {
       const g = gimmicks[i];
+      if (g.type === 'water_zone' || g.type === 'gravity_flip') continue;
       const hw = Math.max(24, g.width * 0.5);
       const hh = Math.max(24, g.height * 0.5);
       if (Math.abs(wx - g.x) <= hw && Math.abs(wy - g.y) <= hh) {
@@ -1531,7 +2062,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
       }
     }
 
-    // Check curved terrain pieces
+    // 2. Check curved terrain pieces
     const curves = activeLevel.curvedTiles || [];
     for (let i = curves.length - 1; i >= 0; i--) {
       const c = curves[i];
@@ -1541,7 +2072,198 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
         return c.id;
       }
     }
+
+    // 3. Check grid tiles (360° Loops, Rings, Ground, Monitors, Badniks, Spawns, etc.)
+    const col = Math.floor(wx / TILE_SIZE);
+    const row = Math.floor(wy / TILE_SIZE);
+    if (col >= 0 && col < activeLevel.width && row >= 0 && row < activeLevel.height) {
+      if (editorLayer === 'background' && activeLevel.bgGrid) {
+        const bgTile = activeLevel.bgGrid[row]?.[col];
+        if (bgTile !== undefined && bgTile !== TileType.EMPTY) {
+          return makeTileSelectionId('bg', col, row);
+        }
+      }
+
+      // Check 6x6 LOOP_HEAD footprint if user clicked anywhere on a loop
+      for (let lr = Math.max(0, row - 5); lr <= row; lr++) {
+        for (let lc = Math.max(0, col - 5); lc <= col; lc++) {
+          if (activeLevel.grid[lr]?.[lc] === TileType.LOOP_HEAD) {
+            return makeTileSelectionId('fg', lc, lr);
+          }
+        }
+      }
+
+      const fgTile = activeLevel.grid[row]?.[col];
+      if (fgTile !== undefined && fgTile !== TileType.EMPTY) {
+        return makeTileSelectionId('fg', col, row);
+      }
+
+      if (activeLevel.bgGrid) {
+        const bgTile = activeLevel.bgGrid[row]?.[col];
+        if (bgTile !== undefined && bgTile !== TileType.EMPTY) {
+          return makeTileSelectionId('bg', col, row);
+        }
+      }
+    }
+
+    // 4. Finally check area zone gimmicks (Water Zones / Anti-Gravity Zones)
+    for (let i = gimmicks.length - 1; i >= 0; i--) {
+      const g = gimmicks[i];
+      if (g.type !== 'water_zone' && g.type !== 'gravity_flip') continue;
+      const hw = Math.max(24, g.width * 0.5);
+      const hh = Math.max(24, g.height * 0.5);
+      if (Math.abs(wx - g.x) <= hw && Math.abs(wy - g.y) <= hh) {
+        return g.id;
+      }
+    }
     return null;
+  };
+
+  const hitTestResizeHandleAt = (wx: number, wy: number) => {
+    if (selectedIds.length !== 1) return null;
+    const selId = selectedIds[0];
+    const tol = 13 / Math.max(0.4, cameraZoom);
+
+    const selGim = (activeLevel.gimmicks || []).find((g) => g.id === selId);
+    if (selGim && (selGim.type === 'water_zone' || selGim.type === 'gravity_flip')) {
+      const hx = selGim.width / 2;
+      const hy = selGim.height / 2;
+      const corners: Array<{ cx: -1 | 1; cy: -1 | 1; x: number; y: number }> = [
+        { cx: -1, cy: -1, x: selGim.x - hx, y: selGim.y - hy },
+        { cx: 1, cy: -1, x: selGim.x + hx, y: selGim.y - hy },
+        { cx: -1, cy: 1, x: selGim.x - hx, y: selGim.y + hy },
+        { cx: 1, cy: 1, x: selGim.x + hx, y: selGim.y + hy },
+      ];
+      for (const c of corners) {
+        if (Math.abs(wx - c.x) <= tol && Math.abs(wy - c.y) <= tol) {
+          return {
+            kind: 'gimmick_corner' as const,
+            gimmick: selGim,
+            cornerX: c.cx,
+            cornerY: c.cy,
+          };
+        }
+      }
+    }
+
+    const selCurvePiece = (activeLevel.curvedTiles || []).find((c) => c.id === selId);
+    if (selCurvePiece) {
+      const rotRad = ((selCurvePiece.rotationDeg || 0) * Math.PI) / 180;
+      const rx = selCurvePiece.x + Math.cos(rotRad) * selCurvePiece.radius;
+      const ry = selCurvePiece.y + Math.sin(rotRad) * selCurvePiece.radius;
+      if (Math.hypot(wx - rx, wy - ry) <= tol) {
+        return {
+          kind: 'curve_radius' as const,
+          curve: selCurvePiece,
+        };
+      }
+    }
+    return null;
+  };
+
+  const eyedropSampleAt = (wx: number, wy: number) => {
+    const col = Math.floor(wx / TILE_SIZE);
+    const row = Math.floor(wy / TILE_SIZE);
+    if (col >= 0 && col < activeLevel.width && row >= 0 && row < activeLevel.height) {
+      const fgTile = activeLevel.grid[row]?.[col];
+      const bgTile = activeLevel.bgGrid?.[row]?.[col];
+      if (editorLayer === 'background' && bgTile !== undefined && bgTile !== TileType.EMPTY) {
+        setSelectedTile(bgTile);
+        setToolMode('brush');
+        return;
+      }
+      if (fgTile !== undefined && fgTile !== TileType.EMPTY) {
+        setSelectedTile(fgTile);
+        setEditorLayer('foreground');
+        setToolMode('brush');
+        return;
+      }
+      if (bgTile !== undefined && bgTile !== TileType.EMPTY) {
+        setSelectedTile(bgTile);
+        setEditorLayer('background');
+        setToolMode('brush');
+        return;
+      }
+    }
+
+    const hitId = hitTestObjectAt(wx, wy);
+    if (hitId) {
+      const gim = (activeLevel.gimmicks || []).find((g) => g.id === hitId);
+      if (gim) {
+        setSelectedGimmickType(gim.type);
+        setActiveCategory('classic_gimmicks');
+        setToolMode('place_gimmick');
+        return;
+      }
+      const crv = (activeLevel.curvedTiles || []).find((c) => c.id === hitId);
+      if (crv) {
+        const matchPreset = CURVE_PRESETS.find((p) => p.defaults.shape === crv.shape);
+        if (matchPreset) setSelectedCurvePresetKey(matchPreset.key);
+        setActiveCategory('curved');
+        setToolMode('place_curve');
+      }
+    }
+  };
+
+  const floodFillAt = (startCol: number, startRow: number) => {
+    const curLevel = draftLevelRef.current;
+    const isBgEdit = editorLayer === 'background';
+    if (
+      !isBgEdit &&
+      (selectedTile === TileType.SPAWN_P1 ||
+        selectedTile === TileType.SPAWN_P2 ||
+        selectedTile === TileType.LOOP_HEAD ||
+        selectedTile === TileType.ONE_WAY_DOOR)
+    ) {
+      applyToolCells([{ col: startCol, row: startRow }], true);
+      return;
+    }
+
+    const srcGrid = isBgEdit
+      ? curLevel.bgGrid && curLevel.bgGrid.length === curLevel.height
+        ? curLevel.bgGrid
+        : Array.from({ length: curLevel.height }, () =>
+            Array(curLevel.width).fill(TileType.EMPTY)
+          )
+      : curLevel.grid;
+
+    const targetTile = srcGrid[startRow]?.[startCol] ?? TileType.EMPTY;
+    if (targetTile === selectedTile) return;
+
+    const nextGrid = srcGrid.map((r) => [...r]);
+    const queue: Array<[number, number]> = [[startCol, startRow]];
+    const visited = new Set<string>([`${startCol},${startRow}`]);
+    let filled = 0;
+
+    while (queue.length > 0 && filled < 2500) {
+      const [c, r] = queue.shift()!;
+      if (r < 0 || r >= curLevel.height || c < 0 || c >= curLevel.width) continue;
+      if ((nextGrid[r]?.[c] ?? TileType.EMPTY) !== targetTile) continue;
+      nextGrid[r][c] = selectedTile;
+      filled++;
+      const neighbors: Array<[number, number]> = [
+        [c + 1, r],
+        [c - 1, r],
+        [c, r + 1],
+        [c, r - 1],
+      ];
+      for (const [nc, nr] of neighbors) {
+        if (nc >= 0 && nc < curLevel.width && nr >= 0 && nr < curLevel.height) {
+          const key = `${nc},${nr}`;
+          if (!visited.has(key)) {
+            visited.add(key);
+            queue.push([nc, nr]);
+          }
+        }
+      }
+    }
+
+    if (filled > 0) {
+      commitLevelUpdate(
+        isBgEdit ? { ...curLevel, bgGrid: nextGrid } : { ...curLevel, grid: nextGrid },
+        true
+      );
+    }
   };
 
   const placeCurveAt = (wx: number, wy: number) => {
@@ -1581,103 +2303,109 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
     setToolMode('select');
   };
 
-  const applyToolAt = (col: number, row: number, recordUndo: boolean = true) => {
+  const applyToolCells = (
+    cells: Array<{ col: number; row: number }>,
+    recordUndo: boolean = true
+  ) => {
+    const curLevel = draftLevelRef.current;
     const isBgEdit = editorLayer === 'background';
-    const nextGrid = activeLevel.grid.map((r) => [...r]);
+    const nextGrid = curLevel.grid.map((r) => [...r]);
     const nextBgGrid = (
-      activeLevel.bgGrid && activeLevel.bgGrid.length === activeLevel.height
-        ? activeLevel.bgGrid.map((r) => [...r])
-        : Array.from({ length: activeLevel.height }, () =>
-            Array(activeLevel.width).fill(TileType.EMPTY)
+      curLevel.bgGrid && curLevel.bgGrid.length === curLevel.height
+        ? curLevel.bgGrid.map((r) => [...r])
+        : Array.from({ length: curLevel.height }, () =>
+            Array(curLevel.width).fill(TileType.EMPTY)
           )
     );
-    let nextP1 = activeLevel.p1Spawn ? { ...activeLevel.p1Spawn } : { x: 4, y: 20 };
-    let nextP2 = activeLevel.p2Spawn ? { ...activeLevel.p2Spawn } : { x: 2, y: 20 };
+    let nextP1 = curLevel.p1Spawn ? { ...curLevel.p1Spawn } : { x: 4, y: 20 };
+    let nextP2 = curLevel.p2Spawn ? { ...curLevel.p2Spawn } : { x: 2, y: 20 };
 
     const setCell = (c: number, r: number, t: TileType) => {
-      if (r >= 0 && r < activeLevel.height && c >= 0 && c < activeLevel.width) {
+      if (r >= 0 && r < curLevel.height && c >= 0 && c < curLevel.width) {
         if (isBgEdit) {
           while (nextBgGrid.length <= r) {
-            nextBgGrid.push(Array(activeLevel.width).fill(TileType.EMPTY));
+            nextBgGrid.push(Array(curLevel.width).fill(TileType.EMPTY));
           }
           if (nextBgGrid[r]) nextBgGrid[r][c] = t;
         } else {
           while (nextGrid.length <= r) {
-            nextGrid.push(Array(activeLevel.width).fill(TileType.EMPTY));
+            nextGrid.push(Array(curLevel.width).fill(TileType.EMPTY));
           }
           if (nextGrid[r]) nextGrid[r][c] = t;
         }
       }
     };
 
-    if (toolMode === 'erase') {
-      setCell(col, row, TileType.EMPTY);
-    } else if (toolMode === 'brush') {
-      if (selectedTile === TileType.SPAWN_P1 && !isBgEdit) {
-        for (let r = 0; r < activeLevel.height; r++) {
-          for (let c = 0; c < activeLevel.width; c++) {
-            if (nextGrid[r][c] === TileType.SPAWN_P1) nextGrid[r][c] = TileType.EMPTY;
+    for (const { col, row } of cells) {
+      if (toolMode === 'erase') {
+        setCell(col, row, TileType.EMPTY);
+      } else if (toolMode === 'brush' || toolMode === 'fill') {
+        if (selectedTile === TileType.SPAWN_P1 && !isBgEdit) {
+          for (let r = 0; r < curLevel.height; r++) {
+            for (let c = 0; c < curLevel.width; c++) {
+              if (nextGrid[r][c] === TileType.SPAWN_P1) nextGrid[r][c] = TileType.EMPTY;
+            }
+          }
+          nextP1 = { x: col, y: row };
+          setCell(col, row, selectedTile);
+        } else if (selectedTile === TileType.SPAWN_P2 && !isBgEdit) {
+          for (let r = 0; r < curLevel.height; r++) {
+            for (let c = 0; c < curLevel.width; c++) {
+              if (nextGrid[r][c] === TileType.SPAWN_P2) nextGrid[r][c] = TileType.EMPTY;
+            }
+          }
+          nextP2 = { x: col, y: row };
+          setCell(col, row, selectedTile);
+        } else if (selectedTile === TileType.ONE_WAY_DOOR && !isBgEdit) {
+          setCell(col, row, TileType.ONE_WAY_DOOR);
+          setCell(col, row - 1, TileType.ONE_WAY_DOOR);
+          setCell(col, row - 2, TileType.ONE_WAY_DOOR);
+        } else {
+          setCell(col, row, selectedTile);
+        }
+      } else if (toolMode === 'stamp_hill_up' || toolMode === 'stamp_hill_down') {
+        const slopeCells = computeSmartSlopeCells(
+          col,
+          row,
+          col,
+          row,
+          toolMode === 'stamp_hill_up' ? 'up' : 'down',
+          curLevel.grid,
+          curLevel.height,
+          curLevel.width,
+          slopeStyle
+        );
+        for (const item of slopeCells) {
+          setCell(item.col, item.row, item.tile);
+        }
+      } else if (toolMode === 'stamp_ring_arc') {
+        const offsets = [
+          [0, 0],
+          [1, -1],
+          [2, -2],
+          [3, -2],
+          [4, -1],
+          [5, 0],
+        ];
+        offsets.forEach(([dx, dy]) => setCell(col + dx, row + dy, TileType.RING));
+      } else if (toolMode === 'stamp_loop_runway') {
+        for (let x = col; x < col + 12; x++) {
+          setCell(x, row, TileType.GROUND_TOP);
+          for (let y = row + 1; y < Math.min(curLevel.height, row + 5); y++) {
+            setCell(x, y, TileType.GROUND_DEEP);
           }
         }
-        nextP1 = { x: col, y: row };
-        setCell(col, row, selectedTile);
-      } else if (selectedTile === TileType.SPAWN_P2 && !isBgEdit) {
-        for (let r = 0; r < activeLevel.height; r++) {
-          for (let c = 0; c < activeLevel.width; c++) {
-            if (nextGrid[r][c] === TileType.SPAWN_P2) nextGrid[r][c] = TileType.EMPTY;
-          }
-        }
-        nextP2 = { x: col, y: row };
-        setCell(col, row, selectedTile);
-      } else if (selectedTile === TileType.ONE_WAY_DOOR && !isBgEdit) {
-        setCell(col, row, TileType.ONE_WAY_DOOR);
-        setCell(col, row - 1, TileType.ONE_WAY_DOOR);
-        setCell(col, row - 2, TileType.ONE_WAY_DOOR);
-      } else {
-        setCell(col, row, selectedTile);
+        setCell(col + 1, row - 1, TileType.BOOSTER_RIGHT);
+        setCell(col + 3, row - 6, TileType.LOOP_HEAD);
+        setCell(col + 5, row - 3, TileType.RING);
+        setCell(col + 6, row - 3, TileType.RING);
+        setCell(col + 7, row - 3, TileType.RING);
       }
-    } else if (toolMode === 'stamp_hill_up' || toolMode === 'stamp_hill_down') {
-      const cells = computeSmartSlopeCells(
-        col,
-        row,
-        col,
-        row,
-        toolMode === 'stamp_hill_up' ? 'up' : 'down',
-        activeLevel.grid,
-        activeLevel.height,
-        activeLevel.width,
-        slopeStyle
-      );
-      for (const item of cells) {
-        setCell(item.col, item.row, item.tile);
-      }
-    } else if (toolMode === 'stamp_ring_arc') {
-      const offsets = [
-        [0, 0],
-        [1, -1],
-        [2, -2],
-        [3, -2],
-        [4, -1],
-        [5, 0],
-      ];
-      offsets.forEach(([dx, dy]) => setCell(col + dx, row + dy, TileType.RING));
-    } else if (toolMode === 'stamp_loop_runway') {
-      for (let x = col; x < col + 12; x++) {
-        setCell(x, row, TileType.GROUND_TOP);
-        for (let y = row + 1; y < Math.min(activeLevel.height, row + 5); y++) {
-          setCell(x, y, TileType.GROUND_DEEP);
-        }
-      }
-      setCell(col + 1, row - 1, TileType.BOOSTER_RIGHT);
-      setCell(col + 3, row - 6, TileType.LOOP_HEAD);
-      setCell(col + 5, row - 3, TileType.RING);
-      setCell(col + 6, row - 3, TileType.RING);
-      setCell(col + 7, row - 3, TileType.RING);
     }
 
     commitLevelUpdate(
       {
-        ...activeLevel,
+        ...curLevel,
         grid: nextGrid,
         bgGrid: nextBgGrid,
         p1Spawn: nextP1,
@@ -1685,6 +2413,10 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
       },
       recordUndo
     );
+  };
+
+  const applyToolAt = (col: number, row: number, recordUndo: boolean = true) => {
+    applyToolCells([{ col, row }], recordUndo);
   };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -1697,6 +2429,11 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
     const world = getWorldCoordsFromClientPos(e.clientX, e.clientY);
     if (!world) return;
 
+    if (toolMode === 'eyedropper' || (e.altKey && (toolMode === 'brush' || toolMode === 'erase' || toolMode === 'fill'))) {
+      eyedropSampleAt(world.x, world.y);
+      return;
+    }
+
     if (toolMode === 'place_curve') {
       placeCurveAt(world.x, world.y);
       return;
@@ -1707,6 +2444,36 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
     }
 
     if (toolMode === 'select') {
+      const resizeHit = !e.shiftKey ? hitTestResizeHandleAt(world.x, world.y) : null;
+      if (resizeHit) {
+        if (resizeHit.kind === 'gimmick_corner') {
+          resizeHandleRef.current = {
+            active: true,
+            kind: 'gimmick_corner',
+            id: resizeHit.gimmick.id,
+            cornerX: resizeHit.cornerX,
+            cornerY: resizeHit.cornerY,
+            origX: resizeHit.gimmick.x,
+            origY: resizeHit.gimmick.y,
+            origW: resizeHit.gimmick.width,
+            origH: resizeHit.gimmick.height,
+            moved: false,
+          };
+        } else {
+          resizeHandleRef.current = {
+            active: true,
+            kind: 'curve_radius',
+            id: resizeHit.curve.id,
+            centerX: resizeHit.curve.x,
+            centerY: resizeHit.curve.y,
+            origRadius: resizeHit.curve.radius,
+            origRadiusY: resizeHit.curve.radiusY ?? resizeHit.curve.radius,
+            moved: false,
+          };
+        }
+        return;
+      }
+
       const hitId = hitTestObjectAt(world.x, world.y);
       if (hitId) {
         let nextSel = [...selectedIds];
@@ -1729,11 +2496,50 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
         for (const g of activeLevel.gimmicks || []) {
           if (selSet.has(g.id)) orig.set(g.id, { x: g.x, y: g.y });
         }
+
+        const origTiles: ClipboardTileEntry[] = [];
+        for (const id of nextSel) {
+          const parsed = parseTileSelectionId(id);
+          if (!parsed) continue;
+          const tVal =
+            parsed.layer === 'fg'
+              ? activeLevel.grid[parsed.row]?.[parsed.col]
+              : activeLevel.bgGrid?.[parsed.row]?.[parsed.col];
+          if (tVal !== undefined && tVal !== TileType.EMPTY) {
+            origTiles.push({ layer: parsed.layer, col: parsed.col, row: parsed.row, tile: tVal });
+          }
+        }
+
+        let baseFgGrid: number[][] | null = null;
+        if (origTiles.some((t) => t.layer === 'fg')) {
+          baseFgGrid = activeLevel.grid.map((r) => [...r]);
+          for (const ot of origTiles) {
+            if (ot.layer === 'fg' && baseFgGrid[ot.row]) {
+              baseFgGrid[ot.row][ot.col] = TileType.EMPTY;
+            }
+          }
+        }
+        let baseBgGrid: number[][] | null = null;
+        if (origTiles.some((t) => t.layer === 'bg') && activeLevel.bgGrid) {
+          baseBgGrid = activeLevel.bgGrid.map((r) => [...r]);
+          for (const ot of origTiles) {
+            if (ot.layer === 'bg' && baseBgGrid[ot.row]) {
+              baseBgGrid[ot.row][ot.col] = TileType.EMPTY;
+            }
+          }
+        }
+
         dragObjectsRef.current = {
           active: true,
           startWorldX: world.x,
           startWorldY: world.y,
           origPositions: orig,
+          origTiles,
+          baseFgGrid,
+          baseBgGrid,
+          origNonTileIds: nextSel.filter((id) => !id.startsWith('tile:')),
+          origP1Spawn: activeLevel.p1Spawn ? { ...activeLevel.p1Spawn } : { x: 4, y: 20 },
+          origP2Spawn: activeLevel.p2Spawn ? { ...activeLevel.p2Spawn } : { x: 2, y: 20 },
           moved: false,
         };
       } else {
@@ -1751,8 +2557,14 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
     const cell = getGridCoordsFromClientPos(e.clientX, e.clientY);
     if (!cell) return;
 
+    if (toolMode === 'fill') {
+      floodFillAt(cell.col, cell.row);
+      return;
+    }
+
     if (
       toolMode === 'ground_rect' ||
+      toolMode === 'smart_water' ||
       toolMode === 'stamp_hill_up' ||
       toolMode === 'stamp_hill_down'
     ) {
@@ -1760,8 +2572,9 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
       return;
     }
 
+    isDraggingPaintRef.current = true;
     setIsDraggingPaint(true);
-    lastSwipedCellRef.current = `${cell.col},${cell.row}`;
+    lastSwipedCellRef.current = { col: cell.col, row: cell.row };
     applyToolAt(cell.col, cell.row, false);
   };
 
@@ -1784,10 +2597,69 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
     setHoverCell(cell);
 
     if (toolMode === 'select' && world) {
+      if (resizeHandleRef.current.active) {
+        const rh = resizeHandleRef.current;
+        rh.moved = true;
+        if (rh.kind === 'gimmick_corner') {
+          const anchorX = rh.origX - rh.cornerX * (rh.origW / 2);
+          const anchorY = rh.origY - rh.cornerY * (rh.origH / 2);
+          const dragX = snapCoord(world.x);
+          const dragY = snapCoord(world.y);
+          const minSize = 32;
+          const rawW = (dragX - anchorX) * rh.cornerX;
+          const rawH = (dragY - anchorY) * rh.cornerY;
+          const newW = Math.max(minSize, rawW);
+          const newH = Math.max(minSize, rawH);
+          const newCenterX = anchorX + rh.cornerX * (newW / 2);
+          const newCenterY = anchorY + rh.cornerY * (newH / 2);
+          commitLevelUpdate(
+            {
+              ...activeLevel,
+              gimmicks: (activeLevel.gimmicks || []).map((g) =>
+                g.id === rh.id
+                  ? {
+                      ...g,
+                      x: Math.round(newCenterX),
+                      y: Math.round(newCenterY),
+                      width: Math.round(newW),
+                      height: Math.round(newH),
+                    }
+                  : g
+              ),
+            },
+            false
+          );
+        } else {
+          const dist = Math.hypot(world.x - rh.centerX, world.y - rh.centerY);
+          const snappedR = Math.max(24, Math.min(360, snapSize > 0 ? Math.round(dist / Math.max(8, snapSize / 2)) * Math.max(8, snapSize / 2) : Math.round(dist)));
+          const ratioY = rh.origRadius > 0 ? rh.origRadiusY / rh.origRadius : 1;
+          commitLevelUpdate(
+            {
+              ...activeLevel,
+              curvedTiles: (activeLevel.curvedTiles || []).map((c) =>
+                c.id === rh.id
+                  ? {
+                      ...c,
+                      radius: snappedR,
+                      radiusY: c.radiusY !== undefined ? Math.max(24, Math.round(snappedR * ratioY)) : undefined,
+                    }
+                  : c
+              ),
+            },
+            false
+          );
+        }
+        return;
+      }
+
       if (dragObjectsRef.current.active) {
         const dx = world.x - dragObjectsRef.current.startWorldX;
         const dy = world.y - dragObjectsRef.current.startWorldY;
-        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragObjectsRef.current.moved = true;
+        const dCol = Math.round(dx / TILE_SIZE);
+        const dRow = Math.round(dy / TILE_SIZE);
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2 || dCol !== 0 || dRow !== 0) {
+          dragObjectsRef.current.moved = true;
+        }
         const orig = dragObjectsRef.current.origPositions;
         const nextCurves = (activeLevel.curvedTiles || []).map((c) => {
           const p = orig.get(c.id);
@@ -1797,11 +2669,57 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
           const p = orig.get(g.id);
           return p ? { ...g, x: snapCoord(p.x + dx), y: snapCoord(p.y + dy) } : g;
         });
-        onUpdateLevel({
-          ...activeLevel,
-          curvedTiles: nextCurves,
-          gimmicks: nextGimmicks,
-        });
+
+        let nextGrid = activeLevel.grid;
+        let nextBgGrid = activeLevel.bgGrid;
+        let nextP1 = activeLevel.p1Spawn;
+        let nextP2 = activeLevel.p2Spawn;
+
+        if (dragObjectsRef.current.origTiles.length > 0) {
+          const { effDCol, effDRow } = computeBoundedTileDelta(
+            dragObjectsRef.current.origTiles,
+            dCol,
+            dRow,
+            activeLevel.width,
+            activeLevel.height
+          );
+          const updatedIds = [...dragObjectsRef.current.origNonTileIds];
+          if (dragObjectsRef.current.baseFgGrid) {
+            nextGrid = dragObjectsRef.current.baseFgGrid.map((r) => [...r]);
+          }
+          if (dragObjectsRef.current.baseBgGrid) {
+            nextBgGrid = dragObjectsRef.current.baseBgGrid.map((r) => [...r]);
+          }
+          nextP1 = { ...dragObjectsRef.current.origP1Spawn };
+          nextP2 = { ...dragObjectsRef.current.origP2Spawn };
+
+          for (const ot of dragObjectsRef.current.origTiles) {
+            const nc = ot.col + effDCol;
+            const nr = ot.row + effDRow;
+            if (ot.layer === 'fg' && nextGrid[nr]) {
+              nextGrid[nr][nc] = ot.tile;
+              if (ot.tile === TileType.SPAWN_P1) nextP1 = { x: nc, y: nr };
+              if (ot.tile === TileType.SPAWN_P2) nextP2 = { x: nc, y: nr };
+            } else if (ot.layer === 'bg' && nextBgGrid && nextBgGrid[nr]) {
+              nextBgGrid[nr][nc] = ot.tile;
+            }
+            updatedIds.push(makeTileSelectionId(ot.layer, nc, nr));
+          }
+          setSelectedIds(updatedIds);
+        }
+
+        commitLevelUpdate(
+          {
+            ...activeLevel,
+            grid: nextGrid,
+            bgGrid: nextBgGrid,
+            curvedTiles: nextCurves,
+            gimmicks: nextGimmicks,
+            p1Spawn: nextP1,
+            p2Spawn: nextP2,
+          },
+          false
+        );
         return;
       }
       if (marqueeBox) {
@@ -1810,26 +2728,38 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
       }
     }
 
-    if (isDraggingPaint && cell && (toolMode === 'brush' || toolMode === 'erase')) {
-      const cellKey = `${cell.col},${cell.row}`;
+    if (isDraggingPaintRef.current && cell && (toolMode === 'brush' || toolMode === 'erase')) {
+      const prevCell = lastSwipedCellRef.current;
       if (
-        cellKey !== lastSwipedCellRef.current &&
+        (!prevCell || prevCell.col !== cell.col || prevCell.row !== cell.row) &&
         selectedTile !== TileType.LOOP_HEAD &&
         selectedTile !== TileType.ONE_WAY_DOOR
       ) {
-        lastSwipedCellRef.current = cellKey;
-        applyToolAt(cell.col, cell.row, false);
+        const lineCells = prevCell
+          ? getBresenhamCells(prevCell.col, prevCell.row, cell.col, cell.row).slice(1)
+          : [cell];
+        lastSwipedCellRef.current = { col: cell.col, row: cell.row };
+        if (lineCells.length > 0) {
+          applyToolCells(lineCells, false);
+        }
       }
     }
   };
 
   const handleMouseUp = () => {
     if (toolMode === 'select') {
+      if (resizeHandleRef.current.active) {
+        if (resizeHandleRef.current.moved) {
+          pushSnapshot(draftLevelRef.current);
+        }
+        resizeHandleRef.current = { active: false };
+      }
       if (dragObjectsRef.current.active) {
         if (dragObjectsRef.current.moved) {
-          pushSnapshot(activeLevel);
+          pushSnapshot(draftLevelRef.current);
         }
         dragObjectsRef.current.active = false;
+        dragObjectsRef.current.moved = false;
       }
       if (marqueeBox) {
         const minX = Math.min(marqueeBox.startX, marqueeBox.endX);
@@ -1844,6 +2774,27 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
           for (const g of activeLevel.gimmicks || []) {
             if (g.x >= minX && g.x <= maxX && g.y >= minY && g.y <= maxY) found.push(g.id);
           }
+
+          // Also include grid tiles (loops, rings, ground, badniks, etc.) inside marquee box
+          const minC = Math.max(0, Math.floor(minX / TILE_SIZE));
+          const maxC = Math.min(activeLevel.width - 1, Math.floor(maxX / TILE_SIZE));
+          const minR = Math.max(0, Math.floor(minY / TILE_SIZE));
+          const maxR = Math.min(activeLevel.height - 1, Math.floor(maxY / TILE_SIZE));
+          for (let r = minR; r <= maxR; r++) {
+            for (let c = minC; c <= maxC; c++) {
+              if (editorLayer === 'background' && activeLevel.bgGrid) {
+                const bt = activeLevel.bgGrid[r]?.[c];
+                if (bt !== undefined && bt !== TileType.EMPTY) {
+                  found.push(makeTileSelectionId('bg', c, r));
+                }
+              } else {
+                const ft = activeLevel.grid[r]?.[c];
+                if (ft !== undefined && ft !== TileType.EMPTY) {
+                  found.push(makeTileSelectionId('fg', c, r));
+                }
+              }
+            }
+          }
           setSelectedIds((prev) => Array.from(new Set([...prev, ...found])));
         }
         setMarqueeBox(null);
@@ -1852,7 +2803,40 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
       return;
     }
 
-    if (
+    if (toolMode === 'smart_water' && rectStart) {
+      const target = hoverCell || rectStart;
+      const isSingleClick = rectStart.col === target.col && rectStart.row === target.row;
+      const minC = Math.min(rectStart.col, target.col);
+      const maxC = isSingleClick
+        ? Math.min(activeLevel.width - 1, minC + 5)
+        : Math.max(rectStart.col, target.col);
+      const minR = Math.min(rectStart.row, target.row);
+      const maxR = isSingleClick
+        ? Math.min(activeLevel.height - 1, minR + 3)
+        : Math.max(rectStart.row, target.row);
+
+      const width = (maxC - minC + 1) * TILE_SIZE;
+      const height = (maxR - minR + 1) * TILE_SIZE;
+      const cx = minC * TILE_SIZE + width / 2;
+      const cy = minR * TILE_SIZE + height / 2;
+
+      const waterTpl =
+        CLASSIC_GIMMICK_PRESETS.find((p) => p.type === 'water_zone') || CLASSIC_GIMMICK_PRESETS[0];
+      const id = `gim_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const created: GimmickObject = {
+        ...JSON.parse(JSON.stringify(waterTpl.defaults)),
+        id,
+        x: cx,
+        y: cy,
+        width,
+        height,
+      };
+      commitLevelUpdate({
+        ...activeLevel,
+        gimmicks: [...(activeLevel.gimmicks || []), created],
+      });
+      setSelectedIds([id]);
+    } else if (
       (toolMode === 'stamp_hill_up' || toolMode === 'stamp_hill_down') &&
       rectStart
     ) {
@@ -1922,28 +2906,34 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
         }
         commitLevelUpdate({ ...activeLevel, grid: nextGrid });
       }
-    } else if (isDraggingPaint) {
-      pushSnapshot(activeLevel);
+    } else if (isDraggingPaintRef.current) {
+      isDraggingPaintRef.current = false;
+      pushSnapshot(draftLevelRef.current);
     }
 
+    isDraggingPaintRef.current = false;
     setRectStart(null);
     setIsDraggingPaint(false);
     setIsPanning(false);
     lastSwipedCellRef.current = null;
   };
 
+  const handleMouseUpRef = useRef<() => void>(() => {});
+  handleMouseUpRef.current = handleMouseUp;
+
   useEffect(() => {
     const handleGlobalRelease = () => {
-      if (isDraggingPaint || dragObjectsRef.current.moved) {
-        pushSnapshot(stateRef.current.activeLevel);
+      if (
+        isDraggingPaintRef.current ||
+        dragObjectsRef.current.active ||
+        resizeHandleRef.current.active ||
+        marqueeBox ||
+        rectStart
+      ) {
+        handleMouseUpRef.current();
+      } else {
+        setIsPanning(false);
       }
-      setIsDraggingPaint(false);
-      setIsPanning(false);
-      dragObjectsRef.current.active = false;
-      dragObjectsRef.current.moved = false;
-      setMarqueeBox(null);
-      lastSwipedCellRef.current = null;
-      setRectStart(null);
     };
     window.addEventListener('mouseup', handleGlobalRelease);
     window.addEventListener('touchend', handleGlobalRelease);
@@ -1951,11 +2941,19 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
       window.removeEventListener('mouseup', handleGlobalRelease);
       window.removeEventListener('touchend', handleGlobalRelease);
     };
-  }, [isDraggingPaint, pushSnapshot]);
+  }, [marqueeBox, rectStart]);
 
   // Mobile Touch Support
   const handleTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
-    if (e.touches.length >= 2 || (!swipeToPlaceMode && toolMode !== 'place_curve' && toolMode !== 'place_gimmick') || toolMode === 'pan_camera') {
+    if (
+      e.touches.length >= 2 ||
+      (!swipeToPlaceMode &&
+        toolMode !== 'place_curve' &&
+        toolMode !== 'place_gimmick' &&
+        toolMode !== 'select' &&
+        toolMode !== 'smart_water') ||
+      toolMode === 'pan_camera'
+    ) {
       const t = e.touches[0];
       setIsPanning(true);
       setPanOrigin({ x: t.clientX, y: t.clientY, cx: camX, cy: camY });
@@ -1972,13 +2970,87 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
       placeGimmickAt(world.x, world.y);
       return;
     }
+    if (toolMode === 'select' && world) {
+      const hitId = hitTestObjectAt(world.x, world.y);
+      if (hitId) {
+        const nextSel = selectedIds.includes(hitId) ? [...selectedIds] : [hitId];
+        setSelectedIds(nextSel);
+        const orig = new Map<string, { x: number; y: number }>();
+        const selSet = new Set(nextSel);
+        for (const c of activeLevel.curvedTiles || []) {
+          if (selSet.has(c.id)) orig.set(c.id, { x: c.x, y: c.y });
+        }
+        for (const g of activeLevel.gimmicks || []) {
+          if (selSet.has(g.id)) orig.set(g.id, { x: g.x, y: g.y });
+        }
+        const origTiles: ClipboardTileEntry[] = [];
+        for (const id of nextSel) {
+          const parsed = parseTileSelectionId(id);
+          if (!parsed) continue;
+          const tVal =
+            parsed.layer === 'fg'
+              ? activeLevel.grid[parsed.row]?.[parsed.col]
+              : activeLevel.bgGrid?.[parsed.row]?.[parsed.col];
+          if (tVal !== undefined && tVal !== TileType.EMPTY) {
+            origTiles.push({ layer: parsed.layer, col: parsed.col, row: parsed.row, tile: tVal });
+          }
+        }
+        let baseFgGrid: number[][] | null = null;
+        if (origTiles.some((ot) => ot.layer === 'fg')) {
+          baseFgGrid = activeLevel.grid.map((r) => [...r]);
+          for (const ot of origTiles) {
+            if (ot.layer === 'fg' && baseFgGrid[ot.row]) baseFgGrid[ot.row][ot.col] = TileType.EMPTY;
+          }
+        }
+        let baseBgGrid: number[][] | null = null;
+        if (origTiles.some((ot) => ot.layer === 'bg') && activeLevel.bgGrid) {
+          baseBgGrid = activeLevel.bgGrid.map((r) => [...r]);
+          for (const ot of origTiles) {
+            if (ot.layer === 'bg' && baseBgGrid[ot.row]) baseBgGrid[ot.row][ot.col] = TileType.EMPTY;
+          }
+        }
+        dragObjectsRef.current = {
+          active: true,
+          startWorldX: world.x,
+          startWorldY: world.y,
+          origPositions: orig,
+          origTiles,
+          baseFgGrid,
+          baseBgGrid,
+          origNonTileIds: nextSel.filter((id) => !id.startsWith('tile:')),
+          origP1Spawn: activeLevel.p1Spawn ? { ...activeLevel.p1Spawn } : { x: 4, y: 20 },
+          origP2Spawn: activeLevel.p2Spawn ? { ...activeLevel.p2Spawn } : { x: 2, y: 20 },
+          moved: false,
+        };
+      } else {
+        setSelectedIds([]);
+        setMarqueeBox({
+          startX: world.x,
+          startY: world.y,
+          endX: world.x,
+          endY: world.y,
+        });
+      }
+      return;
+    }
+
+    if (toolMode === 'eyedropper' && world) {
+      eyedropSampleAt(world.x, world.y);
+      return;
+    }
 
     const cell = getGridCoordsFromClientPos(t.clientX, t.clientY);
     if (!cell) return;
     setHoverCell(cell);
 
+    if (toolMode === 'fill') {
+      floodFillAt(cell.col, cell.row);
+      return;
+    }
+
     if (
       toolMode === 'ground_rect' ||
+      toolMode === 'smart_water' ||
       toolMode === 'stamp_hill_up' ||
       toolMode === 'stamp_hill_down'
     ) {
@@ -1986,15 +3058,90 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
       return;
     }
 
+    isDraggingPaintRef.current = true;
     setIsDraggingPaint(true);
-    lastSwipedCellRef.current = `${cell.col},${cell.row}`;
+    lastSwipedCellRef.current = { col: cell.col, row: cell.row };
     applyToolAt(cell.col, cell.row, false);
   };
 
   const handleTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    const t = e.touches[0];
+    if (!t) return;
+    const world = getWorldCoordsFromClientPos(t.clientX, t.clientY);
+    if (toolMode === 'select' && world) {
+      if (dragObjectsRef.current.active) {
+        const dx = world.x - dragObjectsRef.current.startWorldX;
+        const dy = world.y - dragObjectsRef.current.startWorldY;
+        const dCol = Math.round(dx / TILE_SIZE);
+        const dRow = Math.round(dy / TILE_SIZE);
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2 || dCol !== 0 || dRow !== 0) {
+          dragObjectsRef.current.moved = true;
+        }
+        const orig = dragObjectsRef.current.origPositions;
+        const nextCurves = (activeLevel.curvedTiles || []).map((c) => {
+          const p = orig.get(c.id);
+          return p ? { ...c, x: snapCoord(p.x + dx), y: snapCoord(p.y + dy) } : c;
+        });
+        const nextGimmicks = (activeLevel.gimmicks || []).map((g) => {
+          const p = orig.get(g.id);
+          return p ? { ...g, x: snapCoord(p.x + dx), y: snapCoord(p.y + dy) } : g;
+        });
+        let nextGrid = activeLevel.grid;
+        let nextBgGrid = activeLevel.bgGrid;
+        let nextP1 = activeLevel.p1Spawn;
+        let nextP2 = activeLevel.p2Spawn;
+        if (dragObjectsRef.current.origTiles.length > 0) {
+          const { effDCol, effDRow } = computeBoundedTileDelta(
+            dragObjectsRef.current.origTiles,
+            dCol,
+            dRow,
+            activeLevel.width,
+            activeLevel.height
+          );
+          const updatedIds = [...dragObjectsRef.current.origNonTileIds];
+          if (dragObjectsRef.current.baseFgGrid) {
+            nextGrid = dragObjectsRef.current.baseFgGrid.map((r) => [...r]);
+          }
+          if (dragObjectsRef.current.baseBgGrid) {
+            nextBgGrid = dragObjectsRef.current.baseBgGrid.map((r) => [...r]);
+          }
+          nextP1 = { ...dragObjectsRef.current.origP1Spawn };
+          nextP2 = { ...dragObjectsRef.current.origP2Spawn };
+          for (const ot of dragObjectsRef.current.origTiles) {
+            const nc = ot.col + effDCol;
+            const nr = ot.row + effDRow;
+            if (ot.layer === 'fg' && nextGrid[nr]) {
+              nextGrid[nr][nc] = ot.tile;
+              if (ot.tile === TileType.SPAWN_P1) nextP1 = { x: nc, y: nr };
+              if (ot.tile === TileType.SPAWN_P2) nextP2 = { x: nc, y: nr };
+            } else if (ot.layer === 'bg' && nextBgGrid && nextBgGrid[nr]) {
+              nextBgGrid[nr][nc] = ot.tile;
+            }
+            updatedIds.push(makeTileSelectionId(ot.layer, nc, nr));
+          }
+          setSelectedIds(updatedIds);
+        }
+        commitLevelUpdate(
+          {
+            ...activeLevel,
+            grid: nextGrid,
+            bgGrid: nextBgGrid,
+            curvedTiles: nextCurves,
+            gimmicks: nextGimmicks,
+            p1Spawn: nextP1,
+            p2Spawn: nextP2,
+          },
+          false
+        );
+        return;
+      }
+      if (marqueeBox) {
+        setMarqueeBox((prev) => (prev ? { ...prev, endX: world.x, endY: world.y } : null));
+        return;
+      }
+    }
+
     if (isPanning || e.touches.length >= 2 || !swipeToPlaceMode || toolMode === 'pan_camera') {
-      const t = e.touches[0];
-      if (!t) return;
       const dx = (t.clientX - panOrigin.x) / cameraZoom;
       const dy = (t.clientY - panOrigin.y) / cameraZoom;
       const maxW = activeLevel.width * TILE_SIZE;
@@ -2004,20 +3151,23 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
       return;
     }
 
-    const t = e.touches[0];
-    if (!t) return;
     const cell = getGridCoordsFromClientPos(t.clientX, t.clientY);
     setHoverCell(cell);
 
-    if (isDraggingPaint && cell && (toolMode === 'brush' || toolMode === 'erase')) {
-      const cellKey = `${cell.col},${cell.row}`;
+    if (isDraggingPaintRef.current && cell && (toolMode === 'brush' || toolMode === 'erase')) {
+      const prevCell = lastSwipedCellRef.current;
       if (
-        cellKey !== lastSwipedCellRef.current &&
+        (!prevCell || prevCell.col !== cell.col || prevCell.row !== cell.row) &&
         selectedTile !== TileType.LOOP_HEAD &&
         selectedTile !== TileType.ONE_WAY_DOOR
       ) {
-        lastSwipedCellRef.current = cellKey;
-        applyToolAt(cell.col, cell.row, false);
+        const lineCells = prevCell
+          ? getBresenhamCells(prevCell.col, prevCell.row, cell.col, cell.row).slice(1)
+          : [cell];
+        lastSwipedCellRef.current = { col: cell.col, row: cell.row };
+        if (lineCells.length > 0) {
+          applyToolCells(lineCells, false);
+        }
       }
     }
   };
@@ -2433,6 +3583,47 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
               className="hidden"
             />
           </div>
+
+          {onUndoAllEditorChanges && (
+            <div className="pt-2 border-t border-slate-800 space-y-2">
+              {!confirmUndoAllLevels ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmUndoAllLevels(true)}
+                  className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold bg-amber-600/15 hover:bg-amber-600/30 text-amber-200 border border-amber-500/40 rounded-md transition-colors cursor-pointer"
+                  title="Undo all level and special stage editor changes and restore any deleted default levels"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Undo All Editor Changes &amp; Deleted Default Levels</span>
+                </button>
+              ) : (
+                <div className="bg-amber-950/40 border border-amber-500/50 rounded-lg p-2.5 space-y-2">
+                  <div className="text-[11px] font-semibold text-amber-200 leading-snug">
+                    Undo all level &amp; special stage edits and restore deleted default stages? (Emeralds &amp; Lives stay saved.)
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmUndoAllLevels(false);
+                        onUndoAllEditorChanges();
+                      }}
+                      className="flex-1 py-1 text-[11px] font-bold bg-amber-600 hover:bg-amber-500 text-white rounded cursor-pointer"
+                    >
+                      Confirm Restore
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmUndoAllLevels(false)}
+                      className="px-2.5 py-1 text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Tools & Layer Controls */}
@@ -2483,7 +3674,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
                   ? 'bg-cyan-600 border-cyan-400 text-white'
                   : 'bg-[#0B0F19] border-slate-800 text-slate-300 hover:border-slate-700'
               }`}
-              title="Select, Multi-Select (Marquee / Shift), Drag-Move Curved Tiles & Gimmicks"
+              title="Select, Multi-Select (Marquee / Shift), Drag-Move & Resize (Hotkey: V)"
             >
               <MousePointer className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">Select / Move</span>
@@ -2495,6 +3686,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
                   ? 'bg-blue-600 border-blue-500 text-white'
                   : 'bg-[#0B0F19] border-slate-800 text-slate-300 hover:border-slate-700'
               }`}
+              title="Paint Selected Tile (Hotkey: B · Alt+Click to Sample)"
             >
               <Layers className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">Tile Brush</span>
@@ -2506,9 +3698,34 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
                   ? 'bg-rose-600 border-rose-500 text-white'
                   : 'bg-[#0B0F19] border-slate-800 text-slate-300 hover:border-slate-700'
               }`}
+              title="Erase Tiles (Hotkey: E)"
             >
               <Eraser className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">Eraser</span>
+            </button>
+            <button
+              onClick={() => setToolMode('fill')}
+              className={`flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                toolMode === 'fill'
+                  ? 'bg-teal-600 border-teal-400 text-white'
+                  : 'bg-[#0B0F19] border-slate-800 text-slate-300 hover:border-slate-700'
+              }`}
+              title="Flood Fill Region with Selected Tile (Hotkey: F)"
+            >
+              <PaintBucket className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Flood Fill</span>
+            </button>
+            <button
+              onClick={() => setToolMode('eyedropper')}
+              className={`flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                toolMode === 'eyedropper'
+                  ? 'bg-violet-600 border-violet-400 text-white'
+                  : 'bg-[#0B0F19] border-slate-800 text-slate-300 hover:border-slate-700'
+              }`}
+              title="Sample Tile / Curve / Gimmick from Canvas (Hotkey: I or Alt+Click)"
+            >
+              <Pipette className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Eyedropper</span>
             </button>
             <button
               onClick={() => setToolMode('pan_camera')}
@@ -2517,6 +3734,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
                   ? 'bg-indigo-600 border-indigo-500 text-white'
                   : 'bg-[#0B0F19] border-slate-800 text-slate-300 hover:border-slate-700'
               }`}
+              title="Drag to Pan Camera (Hotkey: H)"
             >
               <Hand className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">Pan Camera</span>
@@ -2595,6 +3813,18 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
               </div>
             )}
             <button
+              onClick={() => setToolMode('smart_water')}
+              className={`col-span-2 flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                toolMode === 'smart_water'
+                  ? 'bg-sky-600 border-sky-400 text-white shadow-inner'
+                  : 'bg-[#0B0F19] border-slate-800 text-sky-300 hover:border-sky-500/60'
+              }`}
+              title="Smart Water: Click one tile and drag to another to create a custom Water Zone between them!"
+            >
+              <Waves className="w-3.5 h-3.5 shrink-0" />
+              <span>Smart Water (Drag Area)</span>
+            </button>
+            <button
               onClick={() => setToolMode('stamp_loop_runway')}
               className={`col-span-2 flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
                 toolMode === 'stamp_loop_runway'
@@ -2647,7 +3877,101 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
             ))}
           </div>
 
-          {activeCategory === 'curved' ? (
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={paletteSearch}
+              onChange={(e) => setPaletteSearch(e.target.value)}
+              placeholder="Search tiles, rings, badniks, curves..."
+              className="w-full pl-8 pr-7 py-1.5 text-xs bg-[#0B0F19] border border-slate-800 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
+            />
+            {paletteSearch && (
+              <button
+                type="button"
+                onClick={() => setPaletteSearch('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                title="Clear search"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          {paletteSearch.trim() !== '' ? (
+            <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+              {PALETTE_ITEMS.filter(
+                (item, idx, arr) =>
+                  item.label.toLowerCase().includes(paletteSearch.toLowerCase()) &&
+                  arr.findIndex((other) => other.type === item.type) === idx
+              ).map((item) => {
+                const isSelected = toolMode === 'brush' && selectedTile === item.type;
+                return (
+                  <button
+                    key={`search-${item.type}`}
+                    onClick={() => {
+                      setSelectedTile(item.type);
+                      setToolMode('brush');
+                    }}
+                    className={`w-full flex items-center gap-2 p-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-blue-600/25 border-blue-500 text-white'
+                        : 'bg-[#0B0F19] border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <span
+                      className="w-3.5 h-3.5 rounded-sm shrink-0 border border-white/20"
+                      style={{ backgroundColor: item.swatch }}
+                    />
+                    <span className="text-xs font-medium truncate flex-1">{item.label}</span>
+                    <span className="text-[10px] font-mono text-slate-500 uppercase">
+                      {item.category}
+                    </span>
+                  </button>
+                );
+              })}
+              {CURVE_PRESETS.filter((cp) =>
+                cp.label.toLowerCase().includes(paletteSearch.toLowerCase())
+              ).map((cp) => (
+                <button
+                  key={`search-curve-${cp.key}`}
+                  onClick={() => {
+                    setSelectedCurvePresetKey(cp.key);
+                    setActiveCategory('curved');
+                    setToolMode('place_curve');
+                  }}
+                  className="w-full flex items-center gap-2 p-2 rounded-lg border bg-[#0B0F19] border-slate-800 text-cyan-200 hover:border-cyan-500 text-left cursor-pointer"
+                >
+                  <span
+                    className="w-3.5 h-3.5 rounded-full shrink-0 border border-white/25"
+                    style={{ backgroundColor: cp.swatch }}
+                  />
+                  <span className="text-xs font-medium truncate flex-1">{cp.label}</span>
+                  <span className="text-[10px] font-mono text-cyan-400">CURVE</span>
+                </button>
+              ))}
+              {CLASSIC_GIMMICK_PRESETS.filter((gp) =>
+                gp.label.toLowerCase().includes(paletteSearch.toLowerCase())
+              ).map((gp) => (
+                <button
+                  key={`search-gim-${gp.type}`}
+                  onClick={() => {
+                    setSelectedGimmickType(gp.type);
+                    setActiveCategory('classic_gimmicks');
+                    setToolMode('place_gimmick');
+                  }}
+                  className="w-full flex items-center gap-2 p-2 rounded-lg border bg-[#0B0F19] border-slate-800 text-amber-200 hover:border-amber-500 text-left cursor-pointer"
+                >
+                  <span
+                    className="w-3.5 h-3.5 rounded-sm shrink-0 border border-white/25"
+                    style={{ backgroundColor: gp.swatch }}
+                  />
+                  <span className="text-xs font-medium truncate flex-1">{gp.label}</span>
+                  <span className="text-[10px] font-mono text-amber-400">GIMMICK</span>
+                </button>
+              ))}
+            </div>
+          ) : activeCategory === 'curved' ? (
             <div className="space-y-2.5">
               <div className="flex items-center justify-between text-[11px] text-cyan-300 font-semibold">
                 <span className="flex items-center gap-1">
@@ -2708,6 +4032,17 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
                   + At Center
                 </button>
               </div>
+              <button
+                onClick={() => setToolMode('smart_water')}
+                className={`w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                  toolMode === 'smart_water'
+                    ? 'bg-sky-600 border-sky-400 text-white'
+                    : 'bg-sky-950/40 border-sky-500/40 text-sky-300 hover:bg-sky-900/50'
+                }`}
+              >
+                <Waves className="w-3.5 h-3.5" />
+                <span>Smart Water Tool (Drag Between 2 Tiles)</span>
+              </button>
               <div className="grid grid-cols-1 gap-1.5 max-h-64 overflow-y-auto pr-1">
                 {CLASSIC_GIMMICK_PRESETS.map((gp) => {
                   const isSel = toolMode === 'place_gimmick' && selectedGimmickType === gp.type;
@@ -2789,6 +4124,20 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
             <span className="font-mono text-slate-400 tabular-nums">
               {hoverCell ? `Tile ${hoverCell.col},${hoverCell.row}` : 'OOB'}
             </span>
+            {!activeLevel.grid.some((row) => row.includes(TileType.GOAL_POST)) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedTile(TileType.GOAL_POST);
+                  setActiveCategory('items');
+                  setToolMode('brush');
+                }}
+                className="px-2 py-0.5 text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 rounded hover:bg-amber-500/30 cursor-pointer"
+                title="No Goal Signpost in stage — click to select Goal Signpost brush"
+              >
+                + Goal Post
+              </button>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -3083,7 +4432,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
                     ? `Curved Terrain: ${selectedCurve.shape}`
                     : selectedGimmick
                     ? `Classic Gimmick: ${selectedGimmick.type}`
-                    : `${selectedIds.length} Objects Selected`}
+                    : `${selectedIds.length} Item${selectedIds.length === 1 ? '' : 's'} Selected`}
                 </span>
                 {selectedCurve && (
                   <>
@@ -3106,7 +4455,37 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
                   </>
                 )}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-0.5 bg-[#0B0F19] p-0.5 rounded border border-slate-800 mr-1">
+                  <button
+                    onClick={() => nudgeSelectedObjects(-1, 0)}
+                    className="p-1 text-slate-300 hover:text-white hover:bg-slate-800 rounded cursor-pointer"
+                    title="Move Selection Left 1 Tile"
+                  >
+                    <ArrowLeft className="w-3 h-3" />
+                  </button>
+                  <button
+                    onClick={() => nudgeSelectedObjects(0, -1)}
+                    className="p-1 text-slate-300 hover:text-white hover:bg-slate-800 rounded cursor-pointer"
+                    title="Move Selection Up 1 Tile"
+                  >
+                    <ArrowUp className="w-3 h-3" />
+                  </button>
+                  <button
+                    onClick={() => nudgeSelectedObjects(0, 1)}
+                    className="p-1 text-slate-300 hover:text-white hover:bg-slate-800 rounded cursor-pointer"
+                    title="Move Selection Down 1 Tile"
+                  >
+                    <ArrowDown className="w-3 h-3" />
+                  </button>
+                  <button
+                    onClick={() => nudgeSelectedObjects(1, 0)}
+                    className="p-1 text-slate-300 hover:text-white hover:bg-slate-800 rounded cursor-pointer"
+                    title="Move Selection Right 1 Tile"
+                  >
+                    <ArrowRight className="w-3 h-3" />
+                  </button>
+                </div>
                 <button
                   onClick={() => duplicateSelectedObjects(32, 0)}
                   className="px-2.5 py-1 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded cursor-pointer"
@@ -3716,14 +5095,56 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({
                     </div>
                     <div>
                       <label className="block text-[10px] text-slate-400 mb-0.5">Water Tint</label>
-                      <input
-                        type="color"
-                        value={selectedGimmick.waterTint || '#0284C7'}
-                        onChange={(e) =>
-                          updateSelectedGimmick({ waterTint: e.target.value })
-                        }
-                        className="w-8 h-7 rounded border border-slate-700 bg-transparent cursor-pointer"
-                      />
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="color"
+                          value={selectedGimmick.waterTint || '#0284C7'}
+                          onChange={(e) =>
+                            updateSelectedGimmick({ waterTint: e.target.value })
+                          }
+                          className="w-8 h-7 rounded border border-slate-700 bg-transparent cursor-pointer shrink-0"
+                        />
+                        {(
+                          [
+                            ['#0284C7', 'Classic Blue'],
+                            ['#06B6D4', 'Hydro Cyan'],
+                            ['#10B981', 'Acid Emerald'],
+                            ['#6366F1', 'Mystic Deep'],
+                          ] as const
+                        ).map(([hex, title]) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => updateSelectedGimmick({ waterTint: hex })}
+                            className="w-5 h-5 rounded border border-white/30 cursor-pointer shrink-0"
+                            style={{ backgroundColor: hex }}
+                            title={title}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                    <div className="flex items-end gap-1">
+                      <button
+                        type="button"
+                        onClick={() => updateSelectedGimmick({ waterCurrentVx: -1.8 })}
+                        className="px-2 py-1 text-[10px] font-mono bg-[#0B0F19] hover:bg-slate-800 border border-slate-800 rounded text-sky-300 cursor-pointer"
+                      >
+                        ← Flow
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateSelectedGimmick({ waterCurrentVx: 0 })}
+                        className="px-2 py-1 text-[10px] font-mono bg-[#0B0F19] hover:bg-slate-800 border border-slate-800 rounded text-slate-300 cursor-pointer"
+                      >
+                        Calm
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateSelectedGimmick({ waterCurrentVx: 1.8 })}
+                        className="px-2 py-1 text-[10px] font-mono bg-[#0B0F19] hover:bg-slate-800 border border-slate-800 rounded text-sky-300 cursor-pointer"
+                      >
+                        Flow →
+                      </button>
                     </div>
                   </>
                 )}

@@ -44,6 +44,31 @@ export function spawnGimmicksFromLevel(level: LevelData): RuntimeGimmickState[] 
     const segCount = Math.max(3, Math.min(12, g.segments ?? 6));
     const minDeg = g.minDeg ?? -135;
     const maxDeg = g.maxDeg ?? -45;
+    const isWaterZone = g.type === 'water_zone';
+    const waterBubbles: RuntimeGimmickState['waterBubbles'] = isWaterZone
+      ? (() => {
+          const bubbles: NonNullable<RuntimeGimmickState['waterBubbles']> = [];
+          const count = Math.max(1, Math.floor(g.width / 150));
+          const left = g.x - g.width / 2;
+          const bottom = g.y + g.height / 2;
+          const top = g.y - g.height / 2;
+          const h = Math.max(32, g.height);
+          for (let i = 0; i < count; i++) {
+            const bx = left + ((i + 0.5) / count) * g.width;
+            const by = bottom - 12 - ((i * 37) % Math.max(16, h - 20));
+            bubbles.push({
+              x: bx,
+              y: Math.max(top + 10, by),
+              radius: g.height >= 80 ? 9 : 5,
+              phase: i * 1.4,
+              big: g.height >= 80,
+              respawnTimer: 0,
+            });
+          }
+          return bubbles;
+        })()
+      : undefined;
+
     return {
       id: g.id,
       type: g.type,
@@ -68,6 +93,7 @@ export function spawnGimmicksFromLevel(level: LevelData): RuntimeGimmickState[] 
       collapseRespawnTimer: 0,
       collapsedSegments: new Array(segCount).fill(0),
       triggerFlash: 0,
+      waterBubbles,
       config: g,
     };
   });
@@ -141,6 +167,33 @@ export function updateGimmicksWorld(
       const grabbed = players.some((p) => p.grabbedGimmickId === g.id);
       if (!grabbed && g.pulleyPos > 0) {
         g.pulleyPos = Math.max(0, g.pulleyPos - 0.015);
+      }
+    } else if (g.type === 'water_zone' && g.waterBubbles) {
+      const topY = g.y - g.height / 2;
+      const bottomY = g.y + g.height / 2;
+      const leftX = g.x - g.width / 2;
+      const curVx = g.config.waterCurrentVx ?? 0;
+      const count = g.waterBubbles.length;
+      for (let i = 0; i < count; i++) {
+        const b = g.waterBubbles[i];
+        if (b.respawnTimer > 0) {
+          b.respawnTimer--;
+          if (b.respawnTimer === 0) {
+            b.x = leftX + ((i + 0.5) / count) * g.width + (Math.random() - 0.5) * 18;
+            b.y = bottomY - 10;
+            b.radius = g.height >= 80 ? 9 : 5;
+            b.big = g.height >= 80;
+          }
+          continue;
+        }
+        b.phase += 0.14;
+        b.y -= b.big ? 0.85 : 1.15;
+        b.x += Math.sin(b.phase) * 0.45 + curVx * 0.25;
+        if (b.x < leftX + 10) b.x = leftX + g.width - 12;
+        if (b.x > leftX + g.width - 10) b.x = leftX + 12;
+        if (b.y <= topY + 6) {
+          b.respawnTimer = b.big ? 45 : 20;
+        }
       }
     }
   }
@@ -250,20 +303,64 @@ export function interactPlayerWithGimmicks(
     }
   }
 
-  // 2. Water Zone Detection & Oxygen Countdown
+  // 2. Water Zone Detection, Hydroplaning Surface Skim & 30Hz Oxygen Countdown
   let activeWater: RuntimeGimmickState | null = null;
+  let hydroplaningWater: RuntimeGimmickState | null = null;
+
   for (const g of gimmicks) {
     if (g.type !== 'water_zone') continue;
     const hw = g.width / 2;
     const hh = g.height / 2;
-    if (
-      player.x >= g.x - hw &&
-      player.x <= g.x + hw &&
-      player.y >= g.y - hh &&
-      player.y <= g.y + hh
-    ) {
-      activeWater = g;
-      break;
+    const waterTopY = g.y - hh;
+    const waterBottomY = g.y + hh;
+    if (player.x >= g.x - hw && player.x <= g.x + hw) {
+      // Classic Sonic 3 Hydroplaning: fast speed across water surface skims on top!
+      const feetY = player.y + 15;
+      const canSkim =
+        !input.down &&
+        (player.gravityDir ?? 1) === 1 &&
+        (Math.abs(player.vx) >= 7.8 || Math.abs(player.gsp) >= 7.8 || player.isSuper) &&
+        feetY >= waterTopY - 4 &&
+        feetY <= waterTopY + 12 &&
+        player.vy >= -1.2 &&
+        player.vy <= 3.6 &&
+        !player.inWater;
+      if (canSkim) {
+        hydroplaningWater = g;
+        break;
+      }
+      if (player.y + 4 >= waterTopY && player.y - 8 <= waterBottomY) {
+        activeWater = g;
+        break;
+      }
+    }
+  }
+
+  if (hydroplaningWater) {
+    const waterTopY = hydroplaningWater.y - hydroplaningWater.height / 2;
+    player.y = waterTopY - 15;
+    player.vy = 0;
+    player.groundAngle = 0;
+    player.surfaceNormalX = 0;
+    player.surfaceNormalY = -1;
+    player.onGround = true;
+    player.onCurveSurface = false;
+    player.inWater = false;
+    player.breathTimer = Math.max(300, (hydroplaningWater.config.breatheTimeSec ?? 30) * 30);
+    player.maxBreathFrames = player.breathTimer;
+    player.drownWarnStep = 6;
+    if (Math.random() < 0.75) {
+      emitParticle(
+        particles,
+        'sparkle',
+        player.x - player.facing * 8,
+        waterTopY,
+        -player.facing * (1.5 + Math.random() * 2.2),
+        -1.6 - Math.random() * 1.8,
+        '#E0F2FE',
+        5,
+        14
+      );
     }
   }
 
@@ -272,7 +369,8 @@ export function interactPlayerWithGimmicks(
   player.inWater = isInWater;
 
   if (isInWater && activeWater) {
-    const breatheMax = Math.max(300, (activeWater.config.breatheTimeSec ?? 30) * 60);
+    const waterTopY = activeWater.y - activeWater.height / 2;
+    const breatheMax = Math.max(150, (activeWater.config.breatheTimeSec ?? 30) * 30);
     player.maxBreathFrames = breatheMax;
 
     if (!wasInWater) {
@@ -282,39 +380,71 @@ export function interactPlayerWithGimmicks(
       player.vx *= 0.72;
       player.gsp *= 0.72;
       player.vy *= 0.48;
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < 10; i++) {
         emitParticle(
           particles,
           'sparkle',
-          player.x + (Math.random() - 0.5) * 18,
-          activeWater.y - activeWater.height / 2,
-          (Math.random() - 0.5) * 3.4,
-          -2.4 - Math.random() * 2.4,
-          '#67E8F9',
+          player.x + (Math.random() - 0.5) * 22,
+          waterTopY,
+          (Math.random() - 0.5) * 3.8,
+          -2.4 - Math.random() * 2.6,
+          i % 2 === 0 ? '#E0F2FE' : '#67E8F9',
           5,
           20
         );
       }
     }
 
-    // Optional underwater water current drift
+    // Optional underwater water current drift (applied via velocity so walls still block cleanly!)
     const currentVx = activeWater.config.waterCurrentVx ?? 0;
     if (Math.abs(currentVx) > 0.01) {
-      player.x += currentVx * 0.45;
-      player.vx += currentVx * 0.04;
+      player.vx += currentVx * 0.085;
+      if (player.onGround) {
+        player.gsp += currentVx * 0.065;
+      }
     }
 
-    // Breath countdown (immune with Bubble Shield or Super/Hyper)
-    if (player.shield === 'bubble' || player.isSuper || player.isHyper) {
+    // Check breathable Big Air Bubbles inside this pool
+    if (activeWater.waterBubbles) {
+      for (const b of activeWater.waterBubbles) {
+        if (b.respawnTimer > 0 || !b.big) continue;
+        if (Math.hypot(player.x - b.x, player.y - b.y) <= b.radius + 15) {
+          b.respawnTimer = 75;
+          player.breathTimer = breatheMax;
+          player.drownWarnStep = 6;
+          soundFX.playWaterSplash(false);
+          emitParticle(particles, 'score_popup', b.x, b.y - 10, 0, -1.0, '#BAE6FD', 11, 28, 'AIR!');
+          for (let s = 0; s < 6; s++) {
+            const ang = (s / 6) * Math.PI * 2;
+            emitParticle(
+              particles,
+              'sparkle',
+              b.x,
+              b.y,
+              Math.cos(ang) * 2.4,
+              Math.sin(ang) * 2.4 - 0.6,
+              '#E0F2FE',
+              4,
+              18
+            );
+          }
+          break;
+        }
+      }
+    }
+
+    // Head submersion check: oxygen drains ONLY when the player's head is underwater!
+    const headUnderWater = player.y - 6 >= waterTopY;
+    if (!headUnderWater || player.shield === 'bubble' || player.isSuper || player.isHyper) {
       player.breathTimer = breatheMax;
       player.drownWarnStep = 6;
     } else {
       player.breathTimer = Math.max(0, (player.breathTimer ?? breatheMax) - 1);
-      if (Math.random() < 0.03) {
-        emitParticle(particles, 'sparkle', player.x, player.y - 10, (Math.random() - 0.5) * 0.4, -1.6, '#E0F2FE', 4, 28);
+      if (Math.random() < 0.04) {
+        emitParticle(particles, 'sparkle', player.x + player.facing * 4, player.y - 10, (Math.random() - 0.5) * 0.4, -1.6, '#E0F2FE', 4, 28);
       }
 
-      const secLeft = Math.ceil((player.breathTimer ?? 0) / 60);
+      const secLeft = Math.ceil((player.breathTimer ?? 0) / 30);
       if (secLeft <= 5 && secLeft >= 1 && (player.drownWarnStep ?? 6) > secLeft) {
         player.drownWarnStep = secLeft;
         soundFX.playDrownWarn(secLeft);
@@ -331,19 +461,19 @@ export function interactPlayerWithGimmicks(
   } else if (wasInWater) {
     // Exiting water!
     soundFX.playWaterSplash(false);
-    player.breathTimer = player.maxBreathFrames ?? 1800;
+    player.breathTimer = player.maxBreathFrames ?? 900;
     player.drownWarnStep = 6;
     if (player.vy < -2) {
       player.vy *= 1.18; // Classic Sonic surface exit boost
     }
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 8; i++) {
       emitParticle(
         particles,
         'sparkle',
-        player.x + (Math.random() - 0.5) * 16,
+        player.x + (Math.random() - 0.5) * 18,
         player.y + 8,
-        (Math.random() - 0.5) * 3,
-        -2.2 - Math.random() * 2,
+        (Math.random() - 0.5) * 3.4,
+        -2.4 - Math.random() * 2.2,
         '#BAE6FD',
         4,
         18

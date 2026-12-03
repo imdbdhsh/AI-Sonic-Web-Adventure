@@ -108,8 +108,8 @@ export function createPlayerEntity(
     gravityDir: 1,
     loopPlane: 0,
     inWater: false,
-    breathTimer: 1800,
-    maxBreathFrames: 1800,
+    breathTimer: 900,
+    maxBreathFrames: 900,
     drownWarnStep: 6,
     coyoteTimer: 0,
     jumpBufferTimer: 0,
@@ -119,6 +119,7 @@ export function createPlayerEntity(
     wasOnGround: false,
     preGroundVy: 0,
     onCurveSurface: false,
+    flameDashTimer: 0,
   };
 }
 
@@ -458,7 +459,18 @@ export function isSolidTile(t: TileType): boolean {
     t === TileType.SPIKES_DOWN ||
     t === TileType.GIMMICK_ACID_POOL ||
     t === TileType.GIMMICK_STEAM_VENT ||
+    isMonitorTile(t) ||
     isCustomBlockTile(t)
+  );
+}
+
+export function isPlayerInBall(player: PlayerEntity): boolean {
+  return (
+    player.state === 'jump' ||
+    player.state === 'roll' ||
+    player.state === 'spindash' ||
+    player.state === 'dropdash_ready' ||
+    player.state === 'hammer_drop'
   );
 }
 
@@ -525,7 +537,18 @@ function getTileSurfaceInfo(
     case TileType.CUSTOM_BLOCK_10:
     case TileType.GIMMICK_ACID_POOL:
     case TileType.GIMMICK_STEAM_VENT:
-    case TileType.ONE_WAY_DOOR_LOCKED: {
+    case TileType.ONE_WAY_DOOR_LOCKED:
+    case TileType.MONITOR_RING:
+    case TileType.MONITOR_SPEED:
+    case TileType.MONITOR_SHIELD:
+    case TileType.MONITOR_FLAME:
+    case TileType.MONITOR_LIGHTNING:
+    case TileType.MONITOR_BUBBLE:
+    case TileType.MONITOR_INVINCIBILITY:
+    case TileType.MONITOR_EGGMAN:
+    case TileType.MONITOR_SWAP:
+    case TileType.MONITOR_SUPER:
+    case TileType.MONITOR_1UP: {
       if (grid && ty > 0 && tile !== TileType.PLATFORM) {
         const aboveTile = getTileAt(grid, tx, ty - 1);
         if (isSlopeTile(aboveTile) || isSolidTile(aboveTile)) {
@@ -579,6 +602,7 @@ export interface StepContext {
   // Non-projectile mecha boss hazards + Mystic Caverns falling stalactites
   hazards: ActiveHazard[];
   gimmicks?: RuntimeGimmickState[];
+  cameraLookAhead?: boolean;
 }
 
 let nextParticleId = 1;
@@ -724,6 +748,7 @@ function hurtPlayer(
 
   if (player.shield !== 'none') {
     player.shield = 'none';
+    player.flameDashTimer = 0;
     player.hurtTimer = 90;
     player.vy = -5.8;
     player.vx = -3.2 * player.facing;
@@ -795,7 +820,8 @@ function hurtPlayer(
     player.inLoop = false;
     player.gravityDir = 1;
     player.inWater = false;
-    player.breathTimer = player.maxBreathFrames || 1800;
+    player.breathTimer = player.maxBreathFrames || 900;
+    player.flameDashTimer = 0;
     player.grabbedGimmickId = null;
     player.loopPlane = 0;
     player.loopCooldown = 30;
@@ -840,7 +866,8 @@ function killPlayerInVoid(player: PlayerEntity, ctx: StepContext) {
   player.inLoop = false;
   player.gravityDir = 1;
   player.inWater = false;
-  player.breathTimer = player.maxBreathFrames || 1800;
+  player.breathTimer = player.maxBreathFrames || 900;
+  player.flameDashTimer = 0;
   player.grabbedGimmickId = null;
   player.loopPlane = 0;
   player.loopCooldown = 30;
@@ -920,7 +947,14 @@ export function killPlayerInChemicals(player: PlayerEntity, ctx: StepContext) {
   player.gsp = 0;
   player.groundAngle = 0;
   player.onGround = false;
+  player.onCurveSurface = false;
   player.inLoop = false;
+  player.gravityDir = 1;
+  player.inWater = false;
+  player.breathTimer = player.maxBreathFrames || 900;
+  player.flameDashTimer = 0;
+  player.grabbedGimmickId = null;
+  player.loopPlane = 0;
   player.loopCooldown = 30;
   player.hurtTimer = 90;
   player.state = 'idle';
@@ -1273,29 +1307,9 @@ export function updatePlayerPhysics(
         16
       );
     }
-    // Super / Hyper Tails' 4 Golden Flickies automatically attack nearby Badniks!
-    if (player.character === 'tails') {
-      for (const b of ctx.badniks) {
-        if (b.alive && Math.hypot(player.x - b.x, player.y - b.y) < 92) {
-          b.alive = false;
-          player.score += 100;
-          soundFX.playPop();
-          addParticle(ctx.particles, 'pop', b.x, b.y, 0, 0, '#FACC15', 20, 18);
-          addParticle(
-            ctx.particles,
-            'score_popup',
-            b.x,
-            b.y - 10,
-            0,
-            -1.2,
-            '#FDE047',
-            11,
-            30,
-            'FLICKY +100'
-          );
-        }
-      }
-    }
+    updateSuperFlickies(player, ctx);
+  } else if (player.superFlickies && player.superFlickies.length > 0) {
+    player.superFlickies = [];
   }
 
   // Check for Super / Hyper Transformation Input (7 Emeralds + 50 Rings + Special Key)
@@ -1341,27 +1355,46 @@ export function updatePlayerPhysics(
   if (player.hurtTimer > 0) player.hurtTimer--;
   if (player.loopCooldown > 0) player.loopCooldown--;
   if (player.flyBoostCooldown > 0) player.flyBoostCooldown--;
+  if ((player.flameDashTimer ?? 0) > 0) {
+    player.flameDashTimer = (player.flameDashTimer ?? 0) - 1;
+    if (player.shield === 'flame' && Math.random() < 0.85) {
+      addParticle(
+        ctx.particles,
+        'smoke',
+        player.x - player.facing * 12,
+        player.y + (Math.random() - 0.5) * 14,
+        -player.facing * (2.5 + Math.random() * 2.5),
+        (Math.random() - 0.5) * 1.4,
+        Math.random() < 0.5 ? '#F97316' : '#FACC15',
+        6,
+        14
+      );
+    }
+  }
 
   // Lightning Shield or Super Form Magnetic Ring Pull
   if (player.shield === 'lightning' || player.isSuper) {
-    const minTx = Math.max(0, Math.floor((player.x - 96) / TILE_SIZE));
-    const maxTx = Math.min(ctx.level.width - 1, Math.floor((player.x + 96) / TILE_SIZE));
-    const minTy = Math.max(0, Math.floor((player.y - 96) / TILE_SIZE));
-    const maxTy = Math.min(ctx.level.height - 1, Math.floor((player.y + 96) / TILE_SIZE));
+    const magnetRadius = 112;
+    const minTx = Math.max(0, Math.floor((player.x - magnetRadius) / TILE_SIZE));
+    const maxTx = Math.min(ctx.level.width - 1, Math.floor((player.x + magnetRadius) / TILE_SIZE));
+    const minTy = Math.max(0, Math.floor((player.y - magnetRadius) / TILE_SIZE));
+    const maxTy = Math.min(ctx.level.height - 1, Math.floor((player.y + magnetRadius) / TILE_SIZE));
     for (let ty = minTy; ty <= maxTy; ty++) {
       for (let tx = minTx; tx <= maxTx; tx++) {
         if (ctx.grid[ty][tx] === TileType.RING) {
           const rx = tx * TILE_SIZE + 16;
           const ry = ty * TILE_SIZE + 16;
-          if (Math.hypot(player.x - rx, player.y - ry) < 92) {
+          if (Math.hypot(player.x - rx, player.y - ry) <= magnetRadius) {
             ctx.grid[ty][tx] = TileType.EMPTY;
             ctx.scatteredRings.push({
               id: nextScatteredRingId++,
               x: rx,
               y: ry,
-              vx: (player.x - rx) * 0.16,
-              vy: (player.y - ry) * 0.16,
-              timer: 120,
+              vx: (player.x - rx) * 0.08,
+              vy: (player.y - ry) * 0.08,
+              timer: 240,
+              magnetized: true,
+              targetPlayerId: player.id,
             });
           }
         }
@@ -1529,7 +1562,8 @@ export function updatePlayerPhysics(
   const waterAccMul = player.inWater ? 0.56 : 1.0;
   const waterJumpMul = player.inWater ? 0.64 : 1.0;
   const gravDir = player.gravityDir ?? 1;
-  const effTop = maxTop * waterSpeedMul;
+  const flameDashActive = (player.flameDashTimer ?? 0) > 0 && player.shield === 'flame';
+  const effTop = flameDashActive ? Number.POSITIVE_INFINITY : maxTop * waterSpeedMul;
   const effAcc = acc * waterAccMul;
 
   // 4. Ground Movement & Spin Dash / Peel-Out (or Coyote Jump!)
@@ -1793,19 +1827,24 @@ export function updatePlayerPhysics(
       soundFX.playJump();
     }
 
-    const airSpeedCap = player.isHyper
-      ? Number.POSITIVE_INFINITY
-      : player.character === 'tails' && (player.state === 'fly' || player.state === 'fly_tired')
-      ? (player.isSuper ? 9.5 : 7.0) * waterSpeedMul
-      : effTop;
+    const airSpeedCap =
+      player.isHyper || flameDashActive
+        ? Number.POSITIVE_INFINITY
+        : player.character === 'tails' && (player.state === 'fly' || player.state === 'fly_tired')
+        ? (player.isSuper ? 9.5 : 7.0) * waterSpeedMul
+        : effTop;
     const airAcc = spec.airAcc * (player.isHyper ? 2.2 : 1.0) * waterAccMul;
 
     if (player.state !== 'ray_glide') {
       if (input.left) {
-        player.vx = Math.max(-airSpeedCap, player.vx - airAcc);
+        if (player.vx > -airSpeedCap) {
+          player.vx = Math.max(-airSpeedCap, player.vx - airAcc);
+        }
         player.facing = -1;
       } else if (input.right) {
-        player.vx = Math.min(airSpeedCap, player.vx + airAcc);
+        if (player.vx < airSpeedCap) {
+          player.vx = Math.min(airSpeedCap, player.vx + airAcc);
+        }
         player.facing = 1;
       }
     }
@@ -1879,20 +1918,21 @@ export function updatePlayerPhysics(
       ) {
         player.shieldActionUsed = true;
         if (player.shield === 'flame') {
-          player.vx = 10.2 * player.facing;
+          player.flameDashTimer = 24;
+          player.vx = Math.max(14.2, Math.abs(player.vx) + 4.4) * player.facing;
           player.vy = 0;
           soundFX.playSpinDashRelease();
-          for (let f = 0; f < 6; f++) {
+          for (let f = 0; f < 8; f++) {
             addParticle(
               ctx.particles,
               'smoke',
               player.x - player.facing * 10,
               player.y + (Math.random() - 0.5) * 14,
-              -player.facing * (2 + Math.random() * 3),
-              (Math.random() - 0.5) * 2,
-              '#F97316',
+              -player.facing * (2.5 + Math.random() * 3.5),
+              (Math.random() - 0.5) * 2.2,
+              f % 2 === 0 ? '#F97316' : '#FACC15',
               7,
-              18
+              20
             );
           }
         } else if (player.shield === 'lightning') {
@@ -2071,6 +2111,8 @@ export function updatePlayerPhysics(
       player.vy = gravDir === 1 ? Math.min(8.6, player.vy + 0.06 * gScale) : Math.max(-8.6, player.vy + 0.06 * gScale);
     } else if (player.state === 'hammer_drop') {
       player.vy = gravDir === 1 ? Math.min(15.5, player.vy + 0.55 * gScale) : Math.max(-15.5, player.vy + 0.55 * gScale);
+    } else if (flameDashActive && (player.flameDashTimer ?? 0) > 14) {
+      player.vy *= 0.6;
     } else {
       player.vy += spec.gravity * gScale;
       if (gravDir === 1) player.vy = Math.min(maxFall, player.vy);
@@ -2199,12 +2241,14 @@ export function updatePlayerPhysics(
   interactWithProjectiles(player, ctx);
   interactWithHazards(player, ctx);
 
-  // 9. Scattered Ring Pickup
+  // 9. Scattered & Magnetized Ring Pickup
   if (player.hurtTimer < 65) {
     for (let i = ctx.scatteredRings.length - 1; i >= 0; i--) {
       const sr = ctx.scatteredRings[i];
-      if (Math.hypot(player.x - sr.x, player.y - sr.y) < 22) {
+      const pickupRadius = sr.magnetized ? 28 : 22;
+      if (Math.hypot(player.x - sr.x, player.y - sr.y) < pickupRadius) {
         player.rings++;
+        player.score += 10;
         soundFX.playRing();
         addParticle(ctx.particles, 'sparkle', sr.x, sr.y, 0, -1, '#FACC15', 5, 16);
         ctx.scatteredRings.splice(i, 1);
@@ -2222,7 +2266,7 @@ export function updatePlayerPhysics(
   player.animTimer += 1 + Math.abs(player.gsp) * 0.25;
   player.animFrame = Math.floor(player.animTimer / 6) % 8;
 
-  updateCamera(player, input, ctx.level, ctx.bosses);
+  updateCamera(player, input, ctx.level, ctx.bosses, ctx.cameraLookAhead !== false);
 }
 
 function resolveHorizontalCollision(player: PlayerEntity, ctx: StepContext) {
@@ -2258,7 +2302,9 @@ function resolveHorizontalCollision(player: PlayerEntity, ctx: StepContext) {
   const dir = player.vx >= 0 ? 1 : -1;
   const sensorX = player.x + dir * PLAYER_HALF_W;
   const tx = Math.floor(sensorX / TILE_SIZE);
-  const sampleYs = player.onGround ? [player.y - 4] : [player.y - 6, player.y + 4];
+  const sampleYs = player.onGround
+    ? [player.y - 6, player.y + 4]
+    : [player.y - 10, player.y, player.y + 10];
 
   for (const sy of sampleYs) {
     const ty = Math.floor(sy / TILE_SIZE);
@@ -2269,6 +2315,7 @@ function resolveHorizontalCollision(player: PlayerEntity, ctx: StepContext) {
     if (isSlopeTile(tileAboveHit)) continue;
     if (
       hitTile !== TileType.BREAKABLE_ROCK &&
+      !isMonitorTile(hitTile) &&
       ty * TILE_SIZE >= player.y + PLAYER_HALF_H - 18 &&
       !isSolidTile(tileAboveHit)
     ) {
@@ -2276,15 +2323,7 @@ function resolveHorizontalCollision(player: PlayerEntity, ctx: StepContext) {
     }
 
     if (hitTile === TileType.BREAKABLE_ROCK) {
-      const canSmash =
-        player.isSuper ||
-        player.character === 'knuckles' ||
-        player.state === 'roll' ||
-        player.state === 'spindash' ||
-        player.state === 'dash' ||
-        player.state === 'peelout' ||
-        Math.abs(player.gsp) >= 4.2 ||
-        Math.abs(player.vx) >= 4.2;
+      const canSmash = player.character === 'knuckles' || isPlayerInBall(player);
       if (canSmash) {
         ctx.grid[ty][tx] = TileType.EMPTY;
         soundFX.playPop();
@@ -2305,8 +2344,16 @@ function resolveHorizontalCollision(player: PlayerEntity, ctx: StepContext) {
       }
     }
 
-    if (hitTile === TileType.LAVA) {
-      if (player.shield !== 'flame' && !player.isSuper && player.invincibleTimer === 0) {
+    // Monitors: solid hitbox on the sides unless the player hits them while in a ball!
+    if (isMonitorTile(hitTile)) {
+      if (isPlayerInBall(player)) {
+        breakMonitorTile(player, tx, ty, hitTile, ctx);
+        continue;
+      }
+    }
+
+    if (hitTile === TileType.LAVA || hitTile === TileType.GIMMICK_LAVA_GEYSER) {
+      if (player.shield !== 'flame' && !player.isSuper && !player.isHyper && player.invincibleTimer === 0) {
         soundFX.playLavaBurn();
         hurtPlayer(player, ctx);
         return;
@@ -2341,12 +2388,14 @@ function resolveHorizontalCollision(player: PlayerEntity, ctx: StepContext) {
       hitTile === TileType.GIMMICK_CONVEYOR_RIGHT ||
       hitTile === TileType.GIMMICK_CONVEYOR_LEFT ||
       hitTile === TileType.ONE_WAY_DOOR_LOCKED ||
+      isMonitorTile(hitTile) ||
       isCustomBlockTile(hitTile)
     ) {
       if (
         player.character === 'knuckles' &&
         player.state === 'glide' &&
-        !isSpikeHazardTile(hitTile)
+        !isSpikeHazardTile(hitTile) &&
+        !isMonitorTile(hitTile)
       ) {
         player.state = 'climb';
         player.vx = 0;
@@ -2375,9 +2424,14 @@ function resolveVerticalCollision(player: PlayerEntity, ctx: StepContext) {
     const txC = Math.floor(player.x / TILE_SIZE);
     const tyHead = Math.floor(headY / TILE_SIZE);
     if (player.vy > 0) {
-      const floorTile = getTileAt(ctx.grid, txC, Math.floor((player.y + PLAYER_HALF_H) / TILE_SIZE));
-      if (isSolidTile(floorTile)) {
-        player.y = Math.floor((player.y + PLAYER_HALF_H) / TILE_SIZE) * TILE_SIZE - PLAYER_HALF_H;
+      const floorTy = Math.floor((player.y + PLAYER_HALF_H) / TILE_SIZE);
+      const floorTile = getTileAt(ctx.grid, txC, floorTy);
+      if (isMonitorTile(floorTile) && isPlayerInBall(player)) {
+        breakMonitorTile(player, txC, floorTy, floorTile, ctx);
+        player.vy = -1.2;
+        if (!player.onGround) return;
+      } else if (isSolidTile(floorTile)) {
+        player.y = floorTy * TILE_SIZE - PLAYER_HALF_H;
         player.vy = 0;
       }
       if (!player.onGround) return;
@@ -2386,6 +2440,12 @@ function resolveVerticalCollision(player: PlayerEntity, ctx: StepContext) {
     let ceilingY: number | null = null;
     for (const r of checkRows) {
       const t = getTileAt(ctx.grid, txC, r);
+      if (isMonitorTile(t) && isPlayerInBall(player) && !player.onGround && player.vy <= 0) {
+        breakMonitorTile(player, txC, r, t, ctx);
+        player.vy = 5.2;
+        player.onGround = false;
+        return;
+      }
       if (isSolidTile(t)) {
         const bottomEdge = (r + 1) * TILE_SIZE;
         if (headY <= bottomEdge + 16 && headY >= bottomEdge - 18) {
@@ -2437,7 +2497,19 @@ function resolveVerticalCollision(player: PlayerEntity, ctx: StepContext) {
     const tx = Math.floor(player.x / TILE_SIZE);
     const ty = Math.floor(topY / TILE_SIZE);
     const ceilTile = getTileAt(ctx.grid, tx, ty);
-    if (
+    if (isMonitorTile(ceilTile)) {
+      if (isPlayerInBall(player)) {
+        breakMonitorTile(player, tx, ty, ceilTile, ctx);
+        if (!player.onGround) {
+          player.vy = 1.2;
+          return;
+        }
+      } else {
+        player.y = (ty + 1) * TILE_SIZE + PLAYER_HALF_H;
+        player.vy = 0;
+        if (!player.onGround) return;
+      }
+    } else if (
       ceilTile === TileType.GROUND_TOP ||
       ceilTile === TileType.GROUND_DEEP ||
       ceilTile === TileType.BREAKABLE_ROCK ||
@@ -2491,7 +2563,7 @@ function resolveVerticalCollision(player: PlayerEntity, ctx: StepContext) {
   const tyFoot = Math.floor(footY / TILE_SIZE);
 
   const candidateRows = player.onGround ? [tyFoot - 1, tyFoot, tyFoot + 1] : [tyFoot, tyFoot + 1];
-  let bestSurface: { surfaceY: number; angle: number; tile: TileType } | null = null;
+  let bestSurface: { surfaceY: number; angle: number; tile: TileType; row: number } | null = null;
 
   for (const r of candidateRows) {
     const t = getTileAt(ctx.grid, txCenter, r);
@@ -2505,12 +2577,19 @@ function resolveVerticalCollision(player: PlayerEntity, ctx: StepContext) {
     const maxTol = player.onGround ? 22 : Math.max(14, player.vy + 8);
     if (footY >= info.surfaceY - minTol && footY <= info.surfaceY + maxTol) {
       if (!bestSurface || Math.abs(footY - info.surfaceY) < Math.abs(footY - bestSurface.surfaceY)) {
-        bestSurface = { ...info, tile: t };
+        bestSurface = { ...info, tile: t, row: r };
       }
     }
   }
 
   if (bestSurface) {
+    if (isMonitorTile(bestSurface.tile) && isPlayerInBall(player) && !player.onGround && player.vy >= 0) {
+      breakMonitorTile(player, txCenter, bestSurface.row, bestSurface.tile, ctx);
+      player.vy = -5.2;
+      player.onGround = false;
+      return;
+    }
+
     const wasAirborne = !player.onGround;
     player.y = bestSurface.surfaceY - PLAYER_HALF_H;
     player.groundAngle = bestSurface.angle;
@@ -2529,7 +2608,7 @@ function resolveVerticalCollision(player: PlayerEntity, ctx: StepContext) {
 
     // Chemical Plant Steam Vents: periodic pressure burst launches players skyward!
     if (bestSurface.tile === TileType.GIMMICK_STEAM_VENT) {
-      const ventCycle = Math.floor(ctx.elapsedMs / 16.67) % 150;
+      const ventCycle = Math.floor(ctx.elapsedMs / (1000 / 30)) % 150;
       if (ventCycle < 55) {
         player.vy = -12.8;
         player.gsp = player.vx;
@@ -2729,7 +2808,7 @@ function resolveVerticalCollision(player: PlayerEntity, ctx: StepContext) {
     }
   } else {
     // Check Dynamic Moving Platforms & Swinging Pendulum Platforms!
-    const globalTick = Math.round(ctx.elapsedMs / 16.67);
+    const globalTick = Math.round(ctx.elapsedMs / (1000 / 30));
     let landedOnDynamicPlatform = false;
     if (player.vy >= -1.5) {
       const minC = Math.max(0, txCenter - 4);
@@ -2769,7 +2848,13 @@ function resolveVerticalCollision(player: PlayerEntity, ctx: StepContext) {
               player.surfaceNormalY = -(player.gravityDir ?? 1);
               if (wasAirborne) {
                 player.gsp = player.vx;
-                if (player.state !== 'roll' && player.state !== 'spindash') {
+                if (player.character === 'sonic' && player.state === 'dropdash_ready') {
+                  player.gsp = Math.max(10.6, Math.abs(player.vx)) * player.facing;
+                  player.vx = player.gsp;
+                  player.state = 'roll';
+                  player.dropdashTimer = 0;
+                  soundFX.playSpinDashRelease();
+                } else if (player.state === 'hammer_drop' || (player.state !== 'roll' && player.state !== 'spindash')) {
                   player.state = Math.abs(player.gsp) > 0.5 ? 'run' : 'idle';
                 }
               } else {
@@ -2912,25 +2997,228 @@ function updateOneWayDoorsForPlayer(
   }
 }
 
+function breakMonitorTile(
+  player: PlayerEntity,
+  tx: number,
+  ty: number,
+  tile: TileType,
+  ctx: StepContext
+) {
+  const tileCenterX = tx * TILE_SIZE + 16;
+  const tileCenterY = ty * TILE_SIZE + 16;
+
+  ctx.grid[ty][tx] = TileType.EMPTY;
+  if (!player.onGround && player.vy > 0) player.vy = -5.2;
+  soundFX.playPop();
+  addParticle(ctx.particles, 'pop', tileCenterX, tileCenterY, 0, 0, '#F8FAFC', 18, 16);
+
+  switch (tile) {
+    case TileType.MONITOR_RING: {
+      player.rings += 10;
+      player.score += 100;
+      soundFX.playRing();
+      addParticle(
+        ctx.particles,
+        'score_popup',
+        tileCenterX,
+        tileCenterY - 8,
+        0,
+        -1.2,
+        '#FACC15',
+        12,
+        35,
+        '+10 RINGS'
+      );
+      break;
+    }
+    case TileType.MONITOR_SPEED: {
+      player.speedShoesTimer = 900;
+      player.score += 100;
+      addParticle(
+        ctx.particles,
+        'score_popup',
+        tileCenterX,
+        tileCenterY - 8,
+        0,
+        -1.2,
+        '#EF4444',
+        12,
+        35,
+        'SPEED SHOES'
+      );
+      break;
+    }
+    case TileType.MONITOR_SHIELD: {
+      player.shield = 'blue';
+      player.score += 100;
+      addParticle(
+        ctx.particles,
+        'score_popup',
+        tileCenterX,
+        tileCenterY - 8,
+        0,
+        -1.2,
+        '#60A5FA',
+        12,
+        35,
+        'BLUE SHIELD'
+      );
+      break;
+    }
+    case TileType.MONITOR_FLAME: {
+      player.shield = 'flame';
+      player.score += 100;
+      addParticle(
+        ctx.particles,
+        'score_popup',
+        tileCenterX,
+        tileCenterY - 8,
+        0,
+        -1.2,
+        '#F97316',
+        12,
+        35,
+        'FLAME SHIELD'
+      );
+      break;
+    }
+    case TileType.MONITOR_LIGHTNING: {
+      player.shield = 'lightning';
+      player.score += 100;
+      addParticle(
+        ctx.particles,
+        'score_popup',
+        tileCenterX,
+        tileCenterY - 8,
+        0,
+        -1.2,
+        '#38BDF8',
+        12,
+        35,
+        'LIGHTNING SHIELD'
+      );
+      break;
+    }
+    case TileType.MONITOR_BUBBLE: {
+      player.shield = 'bubble';
+      player.score += 100;
+      addParticle(
+        ctx.particles,
+        'score_popup',
+        tileCenterX,
+        tileCenterY - 8,
+        0,
+        -1.2,
+        '#34D399',
+        12,
+        35,
+        'BUBBLE SHIELD'
+      );
+      break;
+    }
+    case TileType.MONITOR_INVINCIBILITY: {
+      player.invincibleTimer = 900;
+      player.score += 200;
+      soundFX.playCheckpoint();
+      addParticle(
+        ctx.particles,
+        'score_popup',
+        tileCenterX,
+        tileCenterY - 8,
+        0,
+        -1.2,
+        '#FACC15',
+        12,
+        40,
+        'INVINCIBLE!'
+      );
+      break;
+    }
+    case TileType.MONITOR_EGGMAN: {
+      addParticle(
+        ctx.particles,
+        'score_popup',
+        tileCenterX,
+        tileCenterY - 8,
+        0,
+        -1.2,
+        '#EF4444',
+        12,
+        40,
+        'EGGMAN TRAP!'
+      );
+      hurtPlayer(player, ctx);
+      break;
+    }
+    case TileType.MONITOR_SWAP: {
+      const partner = ctx.players.find((p) => p.id !== player.id);
+      if (partner) {
+        const txSwap = player.x;
+        const tySwap = player.y;
+        player.x = partner.x;
+        player.y = partner.y;
+        partner.x = txSwap;
+        partner.y = tySwap;
+      } else {
+        player.x = Math.min(
+          (ctx.level.width - 4) * TILE_SIZE,
+          player.x + 192 * player.facing
+        );
+      }
+      soundFX.playCheckpoint();
+      addParticle(
+        ctx.particles,
+        'score_popup',
+        player.x,
+        player.y - 16,
+        0,
+        -1.2,
+        '#A855F7',
+        12,
+        40,
+        'TELEPORT SWAP!'
+      );
+      break;
+    }
+    case TileType.MONITOR_SUPER: {
+      // Super "S" Monitor: Grants +50 Rings and transforms into Super Form immediately!
+      player.rings += 50;
+      player.score += 500;
+      triggerSuperTransformation(player, ctx);
+      break;
+    }
+    case TileType.MONITOR_1UP: {
+      // 1-UP Extra Life Monitor: Grants +1 Extra Life!
+      player.lives = (player.lives || 3) + 1;
+      player.livesDeltaThisFrame = (player.livesDeltaThisFrame || 0) + 1;
+      player.score += 500;
+      soundFX.playCheckpoint();
+      addParticle(
+        ctx.particles,
+        'score_popup',
+        tileCenterX,
+        tileCenterY - 12,
+        0,
+        -1.3,
+        '#22C55E',
+        14,
+        55,
+        '1-UP! EXTRA LIFE!'
+      );
+      break;
+    }
+    default:
+      break;
+  }
+}
+
 function collectNearbyTiles(player: PlayerEntity, ctx: StepContext) {
   const minTx = Math.max(0, Math.floor((player.x - 16) / TILE_SIZE));
   const maxTx = Math.min(ctx.level.width - 1, Math.floor((player.x + 16) / TILE_SIZE));
   const minTy = Math.max(0, Math.floor((player.y - 24) / TILE_SIZE));
   const maxTy = Math.min(ctx.level.height - 1, Math.floor((player.y + 24) / TILE_SIZE));
 
-  const isCurledAttack =
-    player.isSuper ||
-    player.state === 'jump' ||
-    player.state === 'roll' ||
-    player.state === 'spindash' ||
-    player.state === 'glide' ||
-    player.state === 'hammer_drop' ||
-    player.state === 'ray_glide' ||
-    player.state === 'dropdash_ready' ||
-    player.state === 'dash' ||
-    player.state === 'peelout' ||
-    Math.abs(player.gsp) >= 5.0 ||
-    Math.abs(player.vx) >= 5.0;
+  const inBall = isPlayerInBall(player);
 
   for (let ty = minTy; ty <= maxTy; ty++) {
     for (let tx = minTx; tx <= maxTx; tx++) {
@@ -2971,210 +3259,15 @@ function collectNearbyTiles(player: PlayerEntity, ctx: StepContext) {
       }
 
       if (isMonitorTile(tile)) {
-        if (isCurledAttack || player.vy > 0.5) {
-          ctx.grid[ty][tx] = TileType.EMPTY;
-          if (!player.onGround && player.vy > 0) player.vy = -5.2;
-          soundFX.playPop();
-          addParticle(ctx.particles, 'pop', tileCenterX, tileCenterY, 0, 0, '#F8FAFC', 18, 16);
-
-          switch (tile) {
-            case TileType.MONITOR_RING: {
-              player.rings += 10;
-              player.score += 100;
-              soundFX.playRing();
-              addParticle(
-                ctx.particles,
-                'score_popup',
-                tileCenterX,
-                tileCenterY - 8,
-                0,
-                -1.2,
-                '#FACC15',
-                12,
-                35,
-                '+10 RINGS'
-              );
-              break;
-            }
-            case TileType.MONITOR_SPEED: {
-              player.speedShoesTimer = 900;
-              player.score += 100;
-              addParticle(
-                ctx.particles,
-                'score_popup',
-                tileCenterX,
-                tileCenterY - 8,
-                0,
-                -1.2,
-                '#EF4444',
-                12,
-                35,
-                'SPEED SHOES'
-              );
-              break;
-            }
-            case TileType.MONITOR_SHIELD: {
-              player.shield = 'blue';
-              player.score += 100;
-              addParticle(
-                ctx.particles,
-                'score_popup',
-                tileCenterX,
-                tileCenterY - 8,
-                0,
-                -1.2,
-                '#60A5FA',
-                12,
-                35,
-                'BLUE SHIELD'
-              );
-              break;
-            }
-            case TileType.MONITOR_FLAME: {
-              player.shield = 'flame';
-              player.score += 100;
-              addParticle(
-                ctx.particles,
-                'score_popup',
-                tileCenterX,
-                tileCenterY - 8,
-                0,
-                -1.2,
-                '#F97316',
-                12,
-                35,
-                'FLAME SHIELD'
-              );
-              break;
-            }
-            case TileType.MONITOR_LIGHTNING: {
-              player.shield = 'lightning';
-              player.score += 100;
-              addParticle(
-                ctx.particles,
-                'score_popup',
-                tileCenterX,
-                tileCenterY - 8,
-                0,
-                -1.2,
-                '#38BDF8',
-                12,
-                35,
-                'LIGHTNING SHIELD'
-              );
-              break;
-            }
-            case TileType.MONITOR_BUBBLE: {
-              player.shield = 'bubble';
-              player.score += 100;
-              addParticle(
-                ctx.particles,
-                'score_popup',
-                tileCenterX,
-                tileCenterY - 8,
-                0,
-                -1.2,
-                '#34D399',
-                12,
-                35,
-                'BUBBLE SHIELD'
-              );
-              break;
-            }
-            case TileType.MONITOR_INVINCIBILITY: {
-              player.invincibleTimer = 900;
-              player.score += 200;
-              soundFX.playCheckpoint();
-              addParticle(
-                ctx.particles,
-                'score_popup',
-                tileCenterX,
-                tileCenterY - 8,
-                0,
-                -1.2,
-                '#FACC15',
-                12,
-                40,
-                'INVINCIBLE!'
-              );
-              break;
-            }
-            case TileType.MONITOR_EGGMAN: {
-              addParticle(
-                ctx.particles,
-                'score_popup',
-                tileCenterX,
-                tileCenterY - 8,
-                0,
-                -1.2,
-                '#EF4444',
-                12,
-                40,
-                'EGGMAN TRAP!'
-              );
-              hurtPlayer(player, ctx);
-              break;
-            }
-            case TileType.MONITOR_SWAP: {
-              const partner = ctx.players.find((p) => p.id !== player.id);
-              if (partner) {
-                const txSwap = player.x;
-                const tySwap = player.y;
-                player.x = partner.x;
-                player.y = partner.y;
-                partner.x = txSwap;
-                partner.y = tySwap;
-              } else {
-                player.x = Math.min(
-                  (ctx.level.width - 4) * TILE_SIZE,
-                  player.x + 192 * player.facing
-                );
-              }
-              soundFX.playCheckpoint();
-              addParticle(
-                ctx.particles,
-                'score_popup',
-                player.x,
-                player.y - 16,
-                0,
-                -1.2,
-                '#A855F7',
-                12,
-                40,
-                'TELEPORT SWAP!'
-              );
-              break;
-            }
-            case TileType.MONITOR_SUPER: {
-              // Super "S" Monitor: Grants +50 Rings and transforms into Super Form immediately!
-              player.rings += 50;
-              player.score += 500;
-              triggerSuperTransformation(player, ctx);
-              break;
-            }
-            case TileType.MONITOR_1UP: {
-              // 1-UP Extra Life Monitor: Grants +1 Extra Life!
-              player.lives = (player.lives || 3) + 1;
-              player.livesDeltaThisFrame = (player.livesDeltaThisFrame || 0) + 1;
-              player.score += 500;
-              soundFX.playCheckpoint();
-              addParticle(
-                ctx.particles,
-                'score_popup',
-                tileCenterX,
-                tileCenterY - 12,
-                0,
-                -1.3,
-                '#22C55E',
-                14,
-                55,
-                '1-UP! EXTRA LIFE!'
-              );
-              break;
-            }
-            default:
-              break;
-          }
+        // Monitors only break when the player is in a ball and genuinely overlaps the monitor hitbox
+        if (
+          inBall &&
+          player.x + PLAYER_HALF_W > tx * TILE_SIZE + 2 &&
+          player.x - PLAYER_HALF_W < (tx + 1) * TILE_SIZE - 2 &&
+          player.y + PLAYER_HALF_H > ty * TILE_SIZE + 2 &&
+          player.y - PLAYER_HALF_H < (ty + 1) * TILE_SIZE - 1
+        ) {
+          breakMonitorTile(player, tx, ty, tile, ctx);
         }
         continue;
       }
@@ -3325,7 +3418,7 @@ function collectNearbyTiles(player: PlayerEntity, ctx: StepContext) {
         }
         case TileType.GIMMICK_STEAM_VENT: {
           // Chemical Plant Steam Vent: riders above the grate get blasted upward!
-          const ventTick = Math.floor(ctx.elapsedMs / 16.67) % 150;
+          const ventTick = Math.floor(ctx.elapsedMs / (1000 / 30)) % 150;
           if (ventTick < 55 && player.y < tileCenterY) {
             player.vy = Math.max(-9.4, player.vy - 1.6);
             player.onGround = false;
@@ -3480,21 +3573,16 @@ function collectNearbyTiles(player: PlayerEntity, ctx: StepContext) {
 
 function interactWithBadniks(player: PlayerEntity, ctx: StepContext) {
   const isInvulnerableAttack = player.isSuper || player.invincibleTimer > 0;
-  const isHighSpeedSprint =
-    player.state === 'dash' ||
-    player.state === 'peelout' ||
-    Math.abs(player.gsp) >= 5.0 ||
-    Math.abs(player.vx) >= 5.0;
   const isSpinAttacking =
     isInvulnerableAttack ||
-    isHighSpeedSprint ||
     player.state === 'jump' ||
     player.state === 'roll' ||
     player.state === 'spindash' ||
     player.state === 'glide' ||
     player.state === 'hammer_drop' ||
     player.state === 'ray_glide' ||
-    player.state === 'dropdash_ready';
+    player.state === 'dropdash_ready' ||
+    (player.flameDashTimer ?? 0) > 0;
 
   for (const b of ctx.badniks) {
     if (!b.alive) continue;
@@ -3530,8 +3618,7 @@ function interactWithBadniks(player: PlayerEntity, ctx: StepContext) {
         continue;
       }
 
-      const stompingFromAbove = !player.onGround && player.vy > 0 && player.y < b.y - 8;
-      if (isSpinAttacking || stompingFromAbove) {
+      if (isSpinAttacking) {
         b.alive = false;
         player.score += 100;
         if (!player.onGround && player.vy > 0) {
@@ -3557,6 +3644,347 @@ function interactWithBadniks(player: PlayerEntity, ctx: StepContext) {
       } else {
         hurtPlayer(player, ctx);
       }
+    }
+  }
+}
+
+function handleFlickyBossDefeat(
+  boss: ActiveBoss,
+  player: PlayerEntity,
+  ctx: StepContext,
+  hitX: number,
+  hitY: number
+) {
+  boss.alive = false;
+  boss.engaged = false;
+  soundFX.playGoalPost();
+
+  if (boss.bossType === 'deathegg') {
+    boss.targetReticleActive = false;
+    ctx.projectiles.length = 0;
+    player.score += 5000;
+    for (const p of ctx.players) {
+      p.forcedCutsceneRun = true;
+      p.facing = 1;
+      p.vx = 6.2;
+      p.gsp = 6.2;
+    }
+    for (let k = 0; k < 24; k++) {
+      addParticle(
+        ctx.particles,
+        'pop',
+        boss.x + (Math.random() - 0.5) * 140,
+        hitY + (Math.random() - 0.5) * 140,
+        (Math.random() - 0.5) * 6,
+        (Math.random() - 0.5) * 6,
+        '#FACC15',
+        32,
+        38
+      );
+    }
+    addParticle(
+      ctx.particles,
+      'score_popup',
+      boss.x,
+      hitY - 40,
+      0,
+      -1.2,
+      '#FACC15',
+      14,
+      65,
+      'DEATH EGG ROBOT DESTROYED +5000!'
+    );
+    return;
+  }
+
+  if (boss.bossType === 'chemical' || boss.bossType === 'mystic') {
+    boss.vortexActive = false;
+    boss.mechVulnerable = false;
+    boss.overheatFrames = 0;
+    boss.floodLevel = 0;
+    boss.ceilingBurrow = false;
+    player.score += 5000;
+    for (let i = ctx.hazards.length - 1; i >= 0; i--) {
+      if (ctx.hazards[i].kind !== 'stalactite') ctx.hazards.splice(i, 1);
+    }
+    for (let k = 0; k < 22; k++) {
+      addParticle(
+        ctx.particles,
+        'pop',
+        boss.x + (Math.random() - 0.5) * 130,
+        boss.y + (Math.random() - 0.5) * 110,
+        (Math.random() - 0.5) * 6,
+        (Math.random() - 0.5) * 6,
+        k % 2 === 0 ? '#FACC15' : '#38BDF8',
+        28,
+        38
+      );
+    }
+    addParticle(
+      ctx.particles,
+      'score_popup',
+      boss.x,
+      boss.y - 32,
+      0,
+      -1.2,
+      '#FACC15',
+      14,
+      70,
+      boss.bossType === 'chemical'
+        ? 'SLIME-CRUSHER MECH DESTROYED +5000!'
+        : 'EGG DRILL-CRUSHER DESTROYED +5000!'
+    );
+    return;
+  }
+
+  player.score += 1000;
+  for (let k = 0; k < 10; k++) {
+    addParticle(
+      ctx.particles,
+      'pop',
+      boss.x + (Math.random() - 0.5) * 64,
+      hitY + (Math.random() - 0.5) * 64,
+      (Math.random() - 0.5) * 5,
+      (Math.random() - 0.5) * 5,
+      '#FACC15',
+      24,
+      34
+    );
+  }
+  addParticle(
+    ctx.particles,
+    'score_popup',
+    boss.x,
+    hitY - 28,
+    0,
+    -1.2,
+    '#FACC15',
+    14,
+    65,
+    boss.bossType === 'silversonic'
+      ? 'SILVER SONIC DEFEATED +1000!'
+      : 'BOSS DEFEATED +1000!'
+  );
+}
+
+function updateSuperFlickies(player: PlayerEntity, ctx: StepContext) {
+  if (!player.isHyper || player.character !== 'tails') {
+    if (player.superFlickies && player.superFlickies.length > 0) {
+      player.superFlickies = [];
+    }
+    return;
+  }
+
+  if (!player.superFlickies || player.superFlickies.length !== 3) {
+    player.superFlickies = [0, 1, 2].map((i) => {
+      const ang = (i * Math.PI * 2) / 3;
+      return {
+        id: i,
+        x: player.x + Math.cos(ang) * 30,
+        y: player.y - 14 + Math.sin(ang) * 14,
+        vx: 0,
+        vy: 0,
+        facing: player.facing,
+        orbitAngle: ang,
+        attackCooldown: 0,
+        targetId: null,
+        wingPhase: i * 1.1,
+      };
+    });
+  }
+
+  const flickies = player.superFlickies;
+  const claimedBadnikIds = new Set<string>();
+
+  for (let idx = 0; idx < flickies.length; idx++) {
+    const f = flickies[idx];
+    f.wingPhase += 0.5;
+    f.orbitAngle += 0.095;
+    if (f.attackCooldown > 0) f.attackCooldown--;
+
+    // If Flicky is very far from Tails (e.g. teleport / respawn), snap back near Tails
+    if (Math.hypot(f.x - player.x, f.y - player.y) > 520) {
+      f.x = player.x + Math.cos(f.orbitAngle) * 30;
+      f.y = player.y - 14 + Math.sin(f.orbitAngle) * 14;
+      f.vx = 0;
+      f.vy = 0;
+      f.targetId = null;
+    }
+
+    let targetBadnik: ActiveBadnik | null = null;
+    let targetBoss: ActiveBoss | null = null;
+    let targetX = 0;
+    let targetY = 0;
+    let bossHitRadius = 30;
+    let bossCanDamage = false;
+
+    if (f.attackCooldown <= 0) {
+      // 1. Prefer unclaimed nearby alive Badniks within 340px of Tails
+      let bestBadnikDist = 340;
+      for (const b of ctx.badniks) {
+        if (!b.alive) continue;
+        if (claimedBadnikIds.has(b.id)) continue;
+        const dPlayer = Math.hypot(b.x - player.x, b.y - player.y);
+        if (dPlayer < bestBadnikDist) {
+          bestBadnikDist = dPlayer;
+          targetBadnik = b;
+        }
+      }
+      // Fallback: share a remaining badnik if all nearby badniks are already claimed
+      if (!targetBadnik) {
+        bestBadnikDist = 340;
+        for (const b of ctx.badniks) {
+          if (!b.alive) continue;
+          const dPlayer = Math.hypot(b.x - player.x, b.y - player.y);
+          if (dPlayer < bestBadnikDist) {
+            bestBadnikDist = dPlayer;
+            targetBadnik = b;
+          }
+        }
+      }
+
+      if (targetBadnik) {
+        claimedBadnikIds.add(targetBadnik.id);
+        targetX = targetBadnik.x;
+        targetY = targetBadnik.y;
+        f.targetId = targetBadnik.id;
+      } else {
+        // 2. Otherwise seek nearest engaged, reachable Boss within 420px!
+        let bestBossDist = 420;
+        for (const boss of ctx.bosses) {
+          if (!boss.alive || !boss.engaged) continue;
+          if (
+            boss.bossType === 'deathegg' &&
+            (boss.deatheggPhase === 'offscreen_targeting' || boss.y < boss.startY - 340)
+          ) {
+            continue;
+          }
+          if (
+            boss.bossType === 'mystic' &&
+            (boss.mechPhase === 'ceiling_burrow' || boss.ceilingBurrow || boss.y < boss.startY - 70)
+          ) {
+            continue;
+          }
+          const dPlayer = Math.hypot(boss.x - player.x, boss.y - player.y);
+          if (dPlayer < bestBossDist) {
+            bestBossDist = dPlayer;
+            targetBoss = boss;
+          }
+        }
+
+        if (targetBoss) {
+          f.targetId = targetBoss.id;
+          if (targetBoss.bossType === 'deathegg') {
+            targetX = targetBoss.x + targetBoss.facing * (19 * 2.4);
+            targetY = targetBoss.y - 34 - 6 * 2.4;
+            bossHitRadius = 38;
+            bossCanDamage = true;
+          } else if (targetBoss.bossType === 'chemical') {
+            targetX = targetBoss.x;
+            targetY = targetBoss.y - 28;
+            bossHitRadius = 30;
+            bossCanDamage = Boolean(targetBoss.mechVulnerable);
+          } else if (targetBoss.bossType === 'mystic') {
+            targetX = targetBoss.x;
+            targetY = targetBoss.y - 26;
+            bossHitRadius = 30;
+            bossCanDamage =
+              targetBoss.mechPhase === 'wall_crash_stun' && (targetBoss.stunFrames || 0) > 0;
+          } else {
+            targetX = targetBoss.x;
+            targetY = targetBoss.y;
+            bossHitRadius = 30;
+            bossCanDamage = true;
+          }
+        } else {
+          f.targetId = null;
+        }
+      }
+    } else {
+      f.targetId = null;
+    }
+
+    if (targetBadnik || targetBoss) {
+      // Homing flight straight toward target enemy or boss
+      const dx = targetX - f.x;
+      const dy = targetY - f.y;
+      const dist = Math.max(1, Math.hypot(dx, dy));
+      const seekSpeed = 11.8;
+      const desiredVx = (dx / dist) * seekSpeed;
+      const desiredVy = (dy / dist) * seekSpeed;
+      f.vx += (desiredVx - f.vx) * 0.32;
+      f.vy += (desiredVy - f.vy) * 0.32;
+      const spd = Math.hypot(f.vx, f.vy);
+      if (spd > 13) {
+        f.vx = (f.vx / spd) * 13;
+        f.vy = (f.vy / spd) * 13;
+      }
+      f.x += f.vx;
+      f.y += f.vy;
+      if (Math.abs(f.vx) > 0.25) f.facing = f.vx >= 0 ? 1 : -1;
+
+      if (targetBadnik && Math.hypot(f.x - targetBadnik.x, f.y - targetBadnik.y) < 24) {
+        // Insta-kill normal enemies (1 damage destroys Badniks!)
+        targetBadnik.alive = false;
+        player.score += 100;
+        soundFX.playEnemyDestroy();
+        addParticle(ctx.particles, 'pop', targetBadnik.x, targetBadnik.y, 0, 0, '#FACC15', 22, 18);
+        addParticle(ctx.particles, 'smoke', targetBadnik.x - 4, targetBadnik.y - 2, -1.1, -1.5, '#CBD5E1', 7, 20);
+        addParticle(ctx.particles, 'sparkle', targetBadnik.x, targetBadnik.y - 4, (Math.random() - 0.5) * 2, -2.2, '#38BDF8', 6, 24);
+        addParticle(
+          ctx.particles,
+          'score_popup',
+          targetBadnik.x,
+          targetBadnik.y - 12,
+          0,
+          -1.2,
+          '#FDE047',
+          11,
+          30,
+          'FLICKY +100'
+        );
+        f.vy = -5.2;
+        f.attackCooldown = 10;
+      } else if (targetBoss && Math.hypot(f.x - targetX, f.y - targetY) < bossHitRadius) {
+        if (targetBoss.invulnTimer === 0 && bossCanDamage) {
+          // Deal 1 damage to Bosses!
+          targetBoss.hp = Math.max(0, targetBoss.hp - 1);
+          targetBoss.invulnTimer = 28;
+          soundFX.playBossHit();
+          addParticle(ctx.particles, 'pop', targetX, targetY, 0, 0, '#FACC15', 24, 18);
+          addParticle(
+            ctx.particles,
+            'score_popup',
+            targetX,
+            targetY - 24,
+            0,
+            -1.2,
+            '#FDE047',
+            11,
+            30,
+            'FLICKY HIT!'
+          );
+          if (targetBoss.hp <= 0) {
+            handleFlickyBossDefeat(targetBoss, player, ctx, targetX, targetY);
+          }
+          f.vx = (f.x < targetX ? -1 : 1) * 5.2;
+          f.vy = -5.0;
+          f.attackCooldown = 24;
+        } else if (!bossCanDamage) {
+          f.vx = (f.x < targetX ? -1 : 1) * 4.5;
+          f.vy = -4.2;
+          f.attackCooldown = 18;
+        }
+      }
+    } else {
+      // Smoothly orbit Tails in formation
+      const destX = player.x + Math.cos(f.orbitAngle) * 32;
+      const destY = player.y - 14 + Math.sin(f.orbitAngle * 1.4) * 14;
+      f.vx = (destX - f.x) * 0.28;
+      f.vy = (destY - f.y) * 0.28;
+      f.x += f.vx;
+      f.y += f.vy;
+      f.facing = Math.abs(f.vx) > 0.35 ? (f.vx >= 0 ? 1 : -1) : player.facing;
     }
   }
 }
@@ -3649,7 +4077,10 @@ function interactWithBosses(player: PlayerEntity, ctx: StepContext) {
     player.state === 'spindash' ||
     player.state === 'glide' ||
     player.state === 'fly' ||
+    player.state === 'hammer_drop' ||
+    player.state === 'ray_glide' ||
     player.state === 'dropdash_ready' ||
+    (player.flameDashTimer ?? 0) > 0 ||
     player.invincibleTimer > 0;
 
   for (const boss of ctx.bosses) {
@@ -4680,7 +5111,7 @@ export function updateWorldEntities(ctx: StepContext) {
   }
 
   // Update Wall-Mounted Lava Shooters (Neo Starlight Zone) & Magma Geysers (Marble Zone)
-  const globalTick = Math.floor(ctx.elapsedMs / 16);
+  const globalTick = Math.round(ctx.elapsedMs / (1000 / 30));
   const pRef = ctx.players[0];
   if (pRef) {
     const minTx = Math.max(0, Math.floor((pRef.x - 440) / TILE_SIZE));
@@ -6145,19 +6576,101 @@ export function updateWorldEntities(ctx: StepContext) {
     }
   }
 
-  // Update Scattered Rings
+  // Update Scattered & Magnetized Rings
   for (let i = ctx.scatteredRings.length - 1; i >= 0; i--) {
     const r = ctx.scatteredRings[i];
-    r.x += r.vx;
-    r.y += r.vy;
-    r.vy += 0.28;
-    r.timer--;
 
-    const tx = Math.floor(r.x / TILE_SIZE);
-    const ty = Math.floor((r.y + 8) / TILE_SIZE);
-    if (isSolidTile(getTileAt(ctx.grid, tx, ty)) && r.vy > 0) {
-      r.y = ty * TILE_SIZE - 8;
-      r.vy = -r.vy * 0.72;
+    // Check if an eligible Lightning Shield / Super player is attracting this ring
+    let magnetTarget: PlayerEntity | null = null;
+    if (r.magnetized) {
+      const preferred =
+        r.targetPlayerId !== undefined
+          ? ctx.players.find(
+              (p) =>
+                p.id === r.targetPlayerId &&
+                !p.gameOverTriggered &&
+                (p.shield === 'lightning' || p.isSuper)
+            ) || null
+          : null;
+      if (preferred) {
+        magnetTarget = preferred;
+      } else {
+        let bestDist = 320;
+        for (const p of ctx.players) {
+          if (p.gameOverTriggered || !(p.shield === 'lightning' || p.isSuper)) continue;
+          const d = Math.hypot(p.x - r.x, p.y - r.y);
+          if (d < bestDist) {
+            bestDist = d;
+            magnetTarget = p;
+          }
+        }
+      }
+      if (!magnetTarget) {
+        // Player lost Lightning Shield / Super form mid-pull -> drop normally
+        r.magnetized = false;
+        r.targetPlayerId = undefined;
+      }
+    } else {
+      // Allow Lightning Shield / Super form to also pull nearby dropped rings
+      let bestDist = 112;
+      for (const p of ctx.players) {
+        if (
+          p.gameOverTriggered ||
+          p.hurtTimer >= 65 ||
+          !(p.shield === 'lightning' || p.isSuper)
+        )
+          continue;
+        const d = Math.hypot(p.x - r.x, p.y - r.y);
+        if (d < bestDist) {
+          bestDist = d;
+          magnetTarget = p;
+        }
+      }
+      if (magnetTarget) {
+        r.magnetized = true;
+        r.targetPlayerId = magnetTarget.id;
+      }
+    }
+
+    if (r.magnetized && magnetTarget) {
+      const dx = magnetTarget.x - r.x;
+      const dy = magnetTarget.y - r.y;
+      const dist = Math.hypot(dx, dy);
+      const nx = dist > 0.001 ? dx / dist : 0;
+      const ny = dist > 0.001 ? dy / dist : 0;
+      const playerSpeed = Math.hypot(magnetTarget.vx, magnetTarget.vy);
+      const pullSpeed = Math.max(8.5, playerSpeed + 5.5);
+      const desiredVx = nx * pullSpeed + magnetTarget.vx * 0.35;
+      const desiredVy = ny * pullSpeed + magnetTarget.vy * 0.35;
+
+      r.vx += (desiredVx - r.vx) * 0.28;
+      r.vy += (desiredVy - r.vy) * 0.28;
+
+      const stepMag = Math.hypot(r.vx, r.vy);
+      if (dist <= stepMag + 12) {
+        r.x = magnetTarget.x;
+        r.y = magnetTarget.y;
+      } else {
+        r.x += r.vx;
+        r.y += r.vy;
+      }
+      if (dist > 360) {
+        r.timer--;
+      } else {
+        r.timer = Math.max(60, r.timer);
+      }
+    } else {
+      r.x += r.vx;
+      r.y += r.vy;
+      r.vy += 0.28;
+      r.timer--;
+
+      const tx = Math.floor(r.x / TILE_SIZE);
+      const ty = Math.floor((r.y + 8) / TILE_SIZE);
+      if (isSolidTile(getTileAt(ctx.grid, tx, ty)) && r.vy > 0) {
+        r.y = ty * TILE_SIZE - 8;
+        r.vy = -r.vy * 0.72;
+      }
     }
 
     if (r.timer <= 0) {
@@ -6182,7 +6695,8 @@ function updateCamera(
   player: PlayerEntity,
   input: ControlInputState,
   level: LevelData,
-  bosses: ActiveBoss[]
+  bosses: ActiveBoss[],
+  cameraLookAhead: boolean = true
 ) {
   // Check if player is inside an active, engaged Boss Arena!
   const lockedBoss = bosses.find(
@@ -6222,7 +6736,8 @@ function updateCamera(
     player.camLookOffsetY *= 0.85;
   }
 
-  const targetX = player.x + player.facing * 42 + player.vx * 5;
+  const lookOffsetX = cameraLookAhead ? player.facing * 42 + player.vx * 5 : 0;
+  const targetX = player.x + lookOffsetX;
   const targetY = player.y + player.camLookOffsetY;
 
   player.camX += (targetX - player.camX) * 0.14;

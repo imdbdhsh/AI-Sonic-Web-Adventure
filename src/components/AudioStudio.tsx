@@ -1,11 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Download,
-  Music,
-  Play,
   RotateCcw,
   Sliders,
-  Square,
   Upload,
   Volume2,
 } from 'lucide-react';
@@ -25,9 +22,6 @@ export const AudioStudio: React.FC = () => {
   }));
   const [selectedPatchKey, setSelectedPatchKey] = useState<SfxPatchKey>('jump');
   const [sfxVol, setSfxVol] = useState<number>(() => soundFX.getSfxVolume());
-  const [musicVol, setMusicVol] = useState<number>(() => soundFX.getMusicVolume());
-  const [musicPlaying, setMusicPlaying] = useState<boolean>(() => soundFX.isMusicPlaying());
-  const [previewTheme, setPreviewTheme] = useState<string>('palms');
 
   const scopeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const envCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -220,7 +214,7 @@ export const AudioStudio: React.FC = () => {
             </h1>
           </div>
           <p className="text-xs text-slate-400">
-            Configure priority-pooled FM/PSG sound effects, separate SFX &amp; Zone Music mix levels, and audition synth curves live.
+            Configure priority-pooled FM/PSG sound effects, master SFX volume mix, and audition synth curves live.
           </p>
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <button
@@ -256,85 +250,27 @@ export const AudioStudio: React.FC = () => {
 
         {/* Separate Master Mix Sliders + Oscilloscope */}
         <div className="lg:col-span-7 space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-[#0B0F19] border border-slate-800 rounded-lg p-3">
-            <div>
-              <div className="flex justify-between text-[11px] mb-1">
-                <span className="text-slate-300 font-semibold flex items-center gap-1">
-                  <Volume2 className="w-3.5 h-3.5 text-blue-400" />
-                  SFX Volume
-                </span>
-                <span className="font-mono text-white tabular-nums">{Math.round(sfxVol * 100)}%</span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.02}
-                value={sfxVol}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setSfxVol(v);
-                  soundFX.setSfxVolume(v);
-                }}
-                className="w-full accent-blue-500 cursor-pointer"
-              />
+          <div className="bg-[#0B0F19] border border-slate-800 rounded-lg p-3">
+            <div className="flex justify-between text-[11px] mb-1">
+              <span className="text-slate-300 font-semibold flex items-center gap-1">
+                <Volume2 className="w-3.5 h-3.5 text-blue-400" />
+                SFX Volume
+              </span>
+              <span className="font-mono text-white tabular-nums">{Math.round(sfxVol * 100)}%</span>
             </div>
-
-            <div>
-              <div className="flex justify-between text-[11px] mb-1">
-                <span className="text-slate-300 font-semibold flex items-center gap-1">
-                  <Music className="w-3.5 h-3.5 text-emerald-400" />
-                  Music Volume
-                </span>
-                <span className="font-mono text-white tabular-nums">{Math.round(musicVol * 100)}%</span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.02}
-                value={musicVol}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setMusicVol(v);
-                  soundFX.setMusicVolume(v);
-                }}
-                className="w-full accent-emerald-500 cursor-pointer"
-              />
-            </div>
-
-            <div className="flex items-center gap-2">
-              <select
-                value={previewTheme}
-                onChange={(e) => {
-                  setPreviewTheme(e.target.value);
-                  soundFX.setMusicTheme(e.target.value);
-                }}
-                className="flex-1 px-2 py-1.5 text-xs bg-[#131B2E] border border-slate-700 rounded text-white"
-              >
-                <option value="palms">Emerald Theme</option>
-                <option value="chemicalplant">Chemical Synth</option>
-                <option value="cave">Mystic Cavern</option>
-                <option value="deathegg">Death Egg</option>
-              </select>
-              <button
-                onClick={() => {
-                  if (musicPlaying) {
-                    soundFX.stopMusic();
-                    setMusicPlaying(false);
-                  } else {
-                    soundFX.startMusic(previewTheme);
-                    setMusicPlaying(true);
-                  }
-                }}
-                className={`px-3 py-1.5 text-xs font-bold rounded flex items-center gap-1 cursor-pointer ${
-                  musicPlaying ? 'bg-rose-600 text-white' : 'bg-emerald-600 text-white'
-                }`}
-              >
-                {musicPlaying ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                {musicPlaying ? 'Stop' : 'Play'}
-              </button>
-            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.02}
+              value={sfxVol}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setSfxVol(v);
+                soundFX.setSfxVolume(v);
+              }}
+              className="w-full accent-blue-500 cursor-pointer"
+            />
           </div>
 
           <div className="flex flex-col gap-1">

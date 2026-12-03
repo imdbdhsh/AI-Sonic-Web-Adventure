@@ -8,6 +8,8 @@ export type SpecialStageType = 'sonic1' | 'sonic3';
 
 export type ShieldType = 'none' | 'blue' | 'flame' | 'lightning' | 'bubble';
 
+export type VisualQuality = 'low' | 'normal' | 'high' | 'fancy';
+
 export interface CharacterPhysicsSpec {
   id: CharacterId;
   name: string;
@@ -162,6 +164,8 @@ export interface SpecialStageData {
   s1Width: number;
   s1Height: number;
   s1Grid: number[][];
+  // Optional per-cell custom hex colors ("row,col" -> "#RRGGBB") for wall blocks
+  s1BlockColors?: Record<string, string>;
   // Sonic 3 "Get Blue Spheres" 3D Planetary Grid (16x16)
   s3Size: number;
   s3Grid: number[][];
@@ -462,6 +466,14 @@ export interface RuntimeGimmickState {
   collapseRespawnTimer: number;
   collapsedSegments: number[];
   triggerFlash: number;
+  waterBubbles?: Array<{
+    x: number;
+    y: number;
+    radius: number;
+    phase: number;
+    big: boolean;
+    respawnTimer: number;
+  }>;
   config: GimmickObject;
 }
 
@@ -593,6 +605,21 @@ export interface PlayerEntity {
   onCurveSurface?: boolean;
   loopEntryDir?: 1 | -1 | 0;
   curveDetachCooldown?: number;
+  flameDashTimer?: number;
+  superFlickies?: SuperFlicky[];
+}
+
+export interface SuperFlicky {
+  id: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  facing: 1 | -1;
+  orbitAngle: number;
+  attackCooldown: number;
+  targetId: string | null;
+  wingPhase: number;
 }
 
 export interface TubeTravelState {
@@ -764,6 +791,8 @@ export interface ScatteredRing {
   vx: number;
   vy: number;
   timer: number;
+  magnetized?: boolean;
+  targetPlayerId?: number;
 }
 
 export interface ParticleFX {

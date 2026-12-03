@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Copy, Download, Upload, Volume2, VolumeX, X } from 'lucide-react';
+import { CheckCircle2, Copy, Download, RotateCcw, Settings, Sparkles, Upload, Volume2, VolumeX, X, Zap } from 'lucide-react';
 import { SfxPatchKey, soundFX } from './audio/soundEngine';
 import { AudioStudio } from './components/AudioStudio';
 import { BackgroundEditor } from './components/BackgroundEditor';
 import { GameStage } from './components/GameStage';
 import { LevelEditor } from './components/LevelEditor';
 import { MultiplayerGuide } from './components/MultiplayerGuide';
+import { SpecialStageEditor } from './components/SpecialStageEditor';
 import { SpecialStageStudio } from './components/SpecialStageStudio';
 import { TilesetStudio } from './components/TilesetStudio';
 import {
@@ -23,9 +24,9 @@ import {
   MultiplayerMode,
   SfxPatch,
   SpecialStageData,
-  SpecialStageType,
   SplitOrientation,
   TilesetConfig,
+  VisualQuality,
 } from './types/engine';
 import { triggerJsonDownload } from './utils/exportHelper';
 
@@ -33,6 +34,7 @@ type ActiveWorkspaceTab =
   | 'play'
   | 'play-game'
   | 'editor'
+  | 'special-editor'
   | 'bg-editor'
   | 'special'
   | 'audio'
@@ -50,13 +52,21 @@ const STORAGE_KEYS = {
   CAMPAIGN_LEVEL_ID: 'sonic_velocity_campaign_level_v11',
   LIVES: 'sonic_velocity_lives_v15',
   CAMPAIGN_LIVES: 'sonic_velocity_campaign_lives_v15',
+  TARGET_FPS: 'sonic_velocity_target_fps_v1',
+  PARTICLES_ENABLED: 'sonic_velocity_particles_enabled_v1',
+  GAME_SPEED: 'sonic_velocity_game_speed_v1',
+  VISUAL_QUALITY: 'sonic_velocity_visual_quality_v1',
+  CAMERA_LOOKAHEAD: 'sonic_velocity_camera_lookahead_v1',
+  CRISP_PIXELS: 'sonic_velocity_crisp_pixels_v1',
 };
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveWorkspaceTab>('play');
+  const [activeTab, setActiveTab] = useState<ActiveWorkspaceTab>('play-game');
   // Tracks whether the player entered a Special Stage from "Play Game" (No-Cheats Mode) vs "Play Zone"
   const [specialStageFromCampaign, setSpecialStageFromCampaign] =
-    useState<boolean>(false);
+    useState<boolean>(true);
+  const [specialStageReturnTab, setSpecialStageReturnTab] =
+    useState<'play' | 'play-game' | 'special-editor'>('play-game');
 
   const [tilesets, setTilesets] = useState<TilesetConfig[]>(() => {
     try {
@@ -235,8 +245,6 @@ export default function App() {
   const [activeLevelId, setActiveLevelId] = useState<string>(levels[0].id);
   const [activeTilesetId, setActiveTilesetId] = useState<string>(tilesets[0].id);
   const [activeSpecialStageNum, setActiveSpecialStageNum] = useState<number>(1);
-  const [specialStageType, setSpecialStageType] =
-    useState<SpecialStageType>('sonic1');
 
   const [p1Character, setP1Character] = useState<CharacterId>('sonic');
   const [p2Character, setP2Character] = useState<CharacterId>('tails');
@@ -250,6 +258,65 @@ export default function App() {
   const [splitOrientation, setSplitOrientation] =
     useState<SplitOrientation>('horizontal');
   const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [sfxEnabled, setSfxEnabled] = useState<boolean>(() => soundFX.isSfxEnabled());
+  const [sfxVolume, setSfxVolume] = useState<number>(() => soundFX.getSfxVolume());
+  const [targetFps, setTargetFps] = useState<30 | 60>(() => {
+    try {
+      const saved = Number(localStorage.getItem(STORAGE_KEYS.TARGET_FPS));
+      return saved === 30 ? 30 : 60;
+    } catch {
+      return 60;
+    }
+  });
+  const [particlesEnabled, setParticlesEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEYS.PARTICLES_ENABLED);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [gameSpeed, setGameSpeed] = useState<1 | 1.2>(() => {
+    try {
+      const saved = Number(localStorage.getItem(STORAGE_KEYS.GAME_SPEED));
+      return saved === 1.2 ? 1.2 : 1;
+    } catch {
+      return 1;
+    }
+  });
+  const [visualQuality, setVisualQuality] = useState<VisualQuality>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEYS.VISUAL_QUALITY);
+      if (saved === 'low' || saved === 'normal' || saved === 'high' || saved === 'fancy') {
+        return saved;
+      }
+    } catch {
+      // Fallback
+    }
+    return 'normal';
+  });
+  const [cameraLookAhead, setCameraLookAhead] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEYS.CAMERA_LOOKAHEAD);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [crispPixels, setCrispPixels] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEYS.CRISP_PIXELS);
+      return saved === null ? false : saved === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
+  const [confirmResetAll, setConfirmResetAll] = useState<boolean>(false);
+  const [confirmUndoEditorChanges, setConfirmUndoEditorChanges] = useState<boolean>(false);
+  const [resetEpoch, setResetEpoch] = useState<number>(0);
+  const [editorResetEpoch, setEditorResetEpoch] = useState<number>(0);
+  const [isGameFullscreen, setIsGameFullscreen] = useState<boolean>(false);
   const [packageNotice, setPackageNotice] = useState<string | null>(null);
   const [exportModalData, setExportModalData] = useState<{
     filename: string;
@@ -257,6 +324,146 @@ export default function App() {
     stageName: string;
   } | null>(null);
   const [copiedJson, setCopiedJson] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!showSettingsModal) {
+      setConfirmResetAll(false);
+      setConfirmUndoEditorChanges(false);
+    }
+  }, [showSettingsModal]);
+
+  const handleChangeTargetFps = useCallback((fps: 30 | 60) => {
+    setTargetFps(fps);
+    try {
+      localStorage.setItem(STORAGE_KEYS.TARGET_FPS, String(fps));
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const handleChangeGameSpeed = useCallback((spd: 1 | 1.2) => {
+    setGameSpeed(spd);
+    try {
+      localStorage.setItem(STORAGE_KEYS.GAME_SPEED, String(spd));
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const handleChangeVisualQuality = useCallback((quality: VisualQuality) => {
+    setVisualQuality(quality);
+    try {
+      localStorage.setItem(STORAGE_KEYS.VISUAL_QUALITY, quality);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const handleToggleCameraLookAhead = useCallback(() => {
+    setCameraLookAhead((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(STORAGE_KEYS.CAMERA_LOOKAHEAD, String(next));
+      } catch {
+        // Ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleCrispPixels = useCallback(() => {
+    setCrispPixels((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(STORAGE_KEYS.CRISP_PIXELS, String(next));
+      } catch {
+        // Ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleParticles = useCallback(() => {
+    setParticlesEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(STORAGE_KEYS.PARTICLES_ENABLED, String(next));
+      } catch {
+        // Ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleSfx = useCallback(() => {
+    setSfxEnabled((prev) => {
+      const next = !prev;
+      soundFX.setSfxEnabled(next);
+      return next;
+    });
+  }, []);
+
+  const handleChangeSfxVolume = useCallback((vol: number) => {
+    setSfxVolume(vol);
+    soundFX.setSfxVolume(vol);
+  }, []);
+
+  const enterGameFullscreen = useCallback(async () => {
+    setIsGameFullscreen(true);
+    const rootEl = document.documentElement;
+    if (rootEl && typeof rootEl.requestFullscreen === 'function' && !document.fullscreenElement) {
+      try {
+        await rootEl.requestFullscreen();
+      } catch {
+        // CSS fixed fullscreen fallback stays active in restricted iframes
+      }
+    }
+  }, []);
+
+  const exitGameFullscreen = useCallback(async () => {
+    setIsGameFullscreen(false);
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        // Ignore browser fullscreen exit errors
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      const active = Boolean(document.fullscreenElement);
+      if (!active && document.fullscreenEnabled) {
+        setIsGameFullscreen((prev) => (prev ? false : prev));
+      } else if (active) {
+        setIsGameFullscreen(true);
+      }
+    };
+    const onEscKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isGameFullscreen && !document.fullscreenElement) {
+        setIsGameFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('keydown', onEscKey);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onEscKey);
+    };
+  }, [isGameFullscreen]);
+
+  // Exit fullscreen automatically if user navigates away from gameplay tabs
+  useEffect(() => {
+    if (
+      isGameFullscreen &&
+      activeTab !== 'play' &&
+      activeTab !== 'play-game' &&
+      activeTab !== 'special'
+    ) {
+      exitGameFullscreen();
+    }
+  }, [activeTab, isGameFullscreen, exitGameFullscreen]);
 
   // Persist custom levels, tilesets, special stages, and emeralds
   useEffect(() => {
@@ -605,11 +812,35 @@ export default function App() {
     []
   );
 
-  const handleUpdateSpecialStage = (updated: SpecialStageData) => {
+  const handleUpdateSpecialStage = useCallback((updated: SpecialStageData) => {
     setSpecialStages((prev) =>
       prev.map((s) => (s.stageNumber === updated.stageNumber ? updated : s))
     );
-  };
+  }, []);
+
+  const handleResetSpecialStage = useCallback((stageNumber: number) => {
+    const def = DEFAULT_SPECIAL_STAGES.find((s) => s.stageNumber === stageNumber);
+    if (!def) return;
+    setSpecialStages((prev) =>
+      prev.map((s) =>
+        s.stageNumber === stageNumber
+          ? {
+              ...def,
+              s1Grid: def.s1Grid.map((r) => [...r]),
+              s1BlockColors: undefined,
+              s3Grid: def.s3Grid.map((r) => [...r]),
+            }
+          : s
+      )
+    );
+  }, []);
+
+  const handleTestPlaySpecialStage = useCallback((stageNumber: number) => {
+    setSpecialStageFromCampaign(false);
+    setSpecialStageReturnTab('special-editor');
+    setActiveSpecialStageNum(stageNumber);
+    setActiveTab('special');
+  }, []);
 
   const handleEarnEmerald = useCallback(
     (stageIndex: number) => {
@@ -677,6 +908,138 @@ export default function App() {
     setActiveLevelId(levels[0].id);
   }, [levels]);
 
+  const handleUndoAllEditorChangesAndRestoreDefaultLevels = useCallback(() => {
+    try {
+      localStorage.removeItem(STORAGE_KEYS.LEVELS);
+      localStorage.removeItem(STORAGE_KEYS.SPECIAL_STAGES);
+    } catch {
+      // Ignore storage access errors
+    }
+
+    const defaultLevelsOrdered = orderCampaignLevels(
+      DEFAULT_LEVELS.map((l) => ({
+        ...l,
+        grid: l.grid.map((r) => [...r]),
+        bgGrid: l.bgGrid ? l.bgGrid.map((r) => [...r]) : undefined,
+        curvedTiles: l.curvedTiles
+          ? JSON.parse(JSON.stringify(l.curvedTiles))
+          : [],
+        gimmicks: l.gimmicks ? JSON.parse(JSON.stringify(l.gimmicks)) : [],
+        p1Spawn: { ...l.p1Spawn },
+        p2Spawn: { ...l.p2Spawn },
+      }))
+    );
+
+    setLevels(defaultLevelsOrdered);
+    setSpecialStages(
+      DEFAULT_SPECIAL_STAGES.map((s) => ({
+        ...s,
+        s1Grid: s.s1Grid.map((r) => [...r]),
+        s1BlockColors: undefined,
+        s3Grid: s.s3Grid.map((r) => [...r]),
+      }))
+    );
+    setTilesets((prev) => {
+      const existingIds = new Set(prev.map((t) => t.id));
+      const missingDefaults = DEFAULT_TILESETS.filter(
+        (d) => !existingIds.has(d.id)
+      );
+      return missingDefaults.length > 0 ? [...prev, ...missingDefaults] : prev;
+    });
+    setActiveLevelId((prev) =>
+      defaultLevelsOrdered.some((l) => l.id === prev)
+        ? prev
+        : defaultLevelsOrdered[0].id
+    );
+    setCampaignLevelId((prev) =>
+      defaultLevelsOrdered.some((l) => l.id === prev)
+        ? prev
+        : defaultLevelsOrdered[0].id
+    );
+    setCheckpointSessions({});
+    setCampaignCheckpointSessions({});
+    setConfirmUndoEditorChanges(false);
+    setShowSettingsModal(false);
+    setEditorResetEpoch((e) => e + 1);
+    setPackageNotice(
+      'All Level & Special Stage Editor changes have been undone and all deleted default levels have been restored.'
+    );
+  }, []);
+
+  const handleResetAllProgressAndChanges = useCallback(() => {
+    try {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('sonic_')) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const k of Object.values(STORAGE_KEYS)) {
+        if (!keysToRemove.includes(k)) keysToRemove.push(k);
+      }
+      for (const key of keysToRemove) {
+        localStorage.removeItem(key);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+
+    const defaultLevelsOrdered = orderCampaignLevels(DEFAULT_LEVELS);
+    setTilesets(DEFAULT_TILESETS);
+    setLevels(defaultLevelsOrdered);
+    setSpecialStages(
+      DEFAULT_SPECIAL_STAGES.map((s) => ({
+        ...s,
+        s1Grid: s.s1Grid.map((r) => [...r]),
+        s3Grid: s.s3Grid.map((r) => [...r]),
+      }))
+    );
+    setChaosEmeralds([false, false, false, false, false, false, false]);
+    setSuperEmeralds([false, false, false, false, false, false, false]);
+    setCampaignEmeralds([false, false, false, false, false, false, false]);
+    setCampaignSuperEmeralds([false, false, false, false, false, false, false]);
+    setCampaignLevelId(defaultLevelsOrdered[0].id);
+    setActiveLevelId(defaultLevelsOrdered[0].id);
+    setActiveTilesetId(DEFAULT_TILESETS[0].id);
+    setActiveSpecialStageNum(1);
+    setLives(3);
+    setCampaignLives(3);
+    setCheckpointSessions({});
+    setCampaignCheckpointSessions({});
+    setP1Character('sonic');
+    setP2Character('tails');
+    setMultiplayerMode('single');
+    setSplitOrientation('horizontal');
+    setTargetFps(60);
+    setParticlesEnabled(true);
+    setGameSpeed(1);
+    setVisualQuality('normal');
+    setCameraLookAhead(true);
+    setCrispPixels(false);
+    setIsMuted(false);
+    setSfxEnabled(true);
+    setSfxVolume(0.85);
+
+    soundFX.resetPatches();
+    soundFX.setMuted(false);
+    soundFX.setSfxEnabled(true);
+    soundFX.setSfxVolume(0.85);
+    invalidateTilesetCache();
+
+    setSpecialStageFromCampaign(true);
+    setSpecialStageReturnTab('play-game');
+    setActiveTab('play-game');
+    setConfirmResetAll(false);
+    setConfirmUndoEditorChanges(false);
+    setShowSettingsModal(false);
+    setResetEpoch((e) => e + 1);
+    setEditorResetEpoch((e) => e + 1);
+    setPackageNotice(
+      'All progress, custom levels, special stages, tilesets, background presets, sounds, and options have been reset to defaults.'
+    );
+  }, []);
+
   const handleSaveCheckpointSession = useCallback(
     (session: LevelCheckpointSession) => {
       setCheckpointSessions((prev) => ({
@@ -715,6 +1078,7 @@ export default function App() {
 
   const handleWarpToNextSpecialStage = useCallback(() => {
     setSpecialStageFromCampaign(false);
+    setSpecialStageReturnTab('play');
     const allChaos = chaosEmeralds.every(Boolean);
     const targetList = allChaos ? superEmeralds : chaosEmeralds;
     const nextUncollectedIdx = targetList.findIndex((owned) => !owned);
@@ -726,6 +1090,7 @@ export default function App() {
 
   const handleWarpToCampaignSpecialStage = useCallback(() => {
     setSpecialStageFromCampaign(true);
+    setSpecialStageReturnTab('play-game');
     const allChaos = campaignEmeralds.every(Boolean);
     const targetList = allChaos ? campaignSuperEmeralds : campaignEmeralds;
     const nextUncollectedIdx = targetList.findIndex((owned) => !owned);
@@ -736,12 +1101,15 @@ export default function App() {
   }, [campaignEmeralds, campaignSuperEmeralds]);
 
   const handleReturnFromSpecialStage = useCallback(() => {
-    if (specialStageFromCampaign) {
+    if (specialStageReturnTab === 'special-editor') {
+      setSpecialStageFromCampaign(false);
+      setActiveTab('special-editor');
+    } else if (specialStageFromCampaign) {
       setActiveTab('play-game');
     } else {
       setActiveTab('play');
     }
-  }, [specialStageFromCampaign]);
+  }, [specialStageFromCampaign, specialStageReturnTab]);
 
   const isNoCheatView =
     activeTab === 'play-game' ||
@@ -761,18 +1129,18 @@ export default function App() {
       <header className="flex items-center justify-between px-6 py-4 border-b border-slate-800/90 bg-[#0B0F19]/95 sticky top-0 z-30">
         {/* Zone 1: Single text element wordmark */}
         <a
-          href="#play"
+          href="#play-game"
           onClick={(e) => {
             e.preventDefault();
-            setSpecialStageFromCampaign(false);
-            setActiveTab('play');
+            setSpecialStageFromCampaign(true);
+            setActiveTab('play-game');
           }}
           className="text-lg font-extrabold tracking-tight text-white font-display whitespace-nowrap"
         >
           Sonic: Web Adventure
         </a>
 
-        {/* Zone 2: Clean text navigation links with "Play Game" right next to "Play Zone" */}
+        {/* Zone 2: Clean text navigation links */}
         <nav className="flex items-center gap-6 text-sm font-medium text-slate-400">
           <button
             onClick={() => {
@@ -816,15 +1184,15 @@ export default function App() {
           <button
             onClick={() => {
               setSpecialStageFromCampaign(false);
-              setActiveTab('special');
+              setActiveTab('special-editor');
             }}
             className={`transition-colors whitespace-nowrap cursor-pointer ${
-              activeTab === 'special'
+              activeTab === 'special-editor'
                 ? 'text-white underline underline-offset-8 decoration-blue-500 decoration-2'
                 : 'hover:text-white'
             }`}
           >
-            Special Stages (1–7)
+            Special Stage Editor
           </button>
           <button
             onClick={() => {
@@ -844,7 +1212,19 @@ export default function App() {
         </nav>
 
         {/* Zone 3: Primary actions */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3">
+          <button
+            onClick={() => {
+              setConfirmResetAll(false);
+              setShowSettingsModal(true);
+            }}
+            className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 bg-[#131B2E] border border-slate-700/80 rounded-lg hover:text-white hover:border-blue-500/60 transition-colors whitespace-nowrap cursor-pointer"
+            title="Game Options (Visual Quality, FPS, Speed, Audio, Reset)"
+          >
+            <Settings className="w-3.5 h-3.5 text-blue-400" />
+            <span>Options</span>
+          </button>
+
           <button
             onClick={handleToggleMute}
             className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-300 bg-[#131B2E] border border-slate-800 rounded-lg hover:text-white hover:border-slate-700 transition-colors whitespace-nowrap cursor-pointer"
@@ -890,8 +1270,8 @@ export default function App() {
               ['play', 'Play Zone'],
               ['play-game', 'Play Game (No Cheats)'],
               ['editor', 'Level Editor'],
+              ['special-editor', 'Special Stage Editor'],
               ['bg-editor', 'Background Studio'],
-              ['special', 'Special Stages (S1 & S3)'],
               ['audio', 'SFX Sound Editor'],
               ['tilesets', 'Custom Tileset Studio'],
               ['multiplayer', '2P Split-Screen Setup'],
@@ -1061,6 +1441,7 @@ export default function App() {
       <main className="flex-1">
         {activeTab === 'play' && (
           <GameStage
+            key={`play-${resetEpoch}-${editorResetEpoch}`}
             levels={levels}
             activeLevelId={activeLevelId}
             tilesets={tilesets}
@@ -1086,11 +1467,31 @@ export default function App() {
             onEnterSpecialStage={handleWarpToNextSpecialStage}
             onExportStagePackage={handleExportStagePackage}
             onImportStagePackage={handleImportStagePackage}
+            isFullscreen={isGameFullscreen}
+            onEnterFullscreen={enterGameFullscreen}
+            onExitFullscreen={exitGameFullscreen}
+            targetFps={targetFps}
+            particlesEnabled={particlesEnabled}
+            sfxEnabled={sfxEnabled}
+            gameSpeed={gameSpeed}
+            visualQuality={visualQuality}
+            cameraLookAhead={cameraLookAhead}
+            crispPixels={crispPixels}
+            onChangeTargetFps={handleChangeTargetFps}
+            onToggleParticles={handleToggleParticles}
+            onToggleSfx={handleToggleSfx}
+            onChangeGameSpeed={handleChangeGameSpeed}
+            onChangeVisualQuality={handleChangeVisualQuality}
+            onOpenSettings={() => {
+              setConfirmResetAll(false);
+              setShowSettingsModal(true);
+            }}
           />
         )}
 
         {activeTab === 'play-game' && (
           <GameStage
+            key={`campaign-${resetEpoch}-${editorResetEpoch}`}
             levels={levels}
             activeLevelId={campaignLevelId}
             tilesets={tilesets}
@@ -1117,11 +1518,31 @@ export default function App() {
             onChangeSplitOrientation={setSplitOrientation}
             onOpenEditor={() => {}}
             onEnterSpecialStage={handleWarpToCampaignSpecialStage}
+            isFullscreen={isGameFullscreen}
+            onEnterFullscreen={enterGameFullscreen}
+            onExitFullscreen={exitGameFullscreen}
+            targetFps={targetFps}
+            particlesEnabled={particlesEnabled}
+            sfxEnabled={sfxEnabled}
+            gameSpeed={gameSpeed}
+            visualQuality={visualQuality}
+            cameraLookAhead={cameraLookAhead}
+            crispPixels={crispPixels}
+            onChangeTargetFps={handleChangeTargetFps}
+            onToggleParticles={handleToggleParticles}
+            onToggleSfx={handleToggleSfx}
+            onChangeGameSpeed={handleChangeGameSpeed}
+            onChangeVisualQuality={handleChangeVisualQuality}
+            onOpenSettings={() => {
+              setConfirmResetAll(false);
+              setShowSettingsModal(true);
+            }}
           />
         )}
 
         {activeTab === 'editor' && (
           <LevelEditor
+            key={`editor-${resetEpoch}-${editorResetEpoch}`}
             levels={levels}
             activeLevelId={activeLevelId}
             tilesets={tilesets}
@@ -1129,17 +1550,32 @@ export default function App() {
             onUpdateLevel={handleUpdateLevel}
             onCreateLevel={handleCreateLevel}
             onDeleteLevel={handleDeleteLevel}
+            onUndoAllEditorChanges={handleUndoAllEditorChangesAndRestoreDefaultLevels}
             onTestPlayLevel={() => setActiveTab('play')}
             onExportStagePackage={handleExportStagePackage}
             onImportStagePackage={handleImportStagePackage}
           />
         )}
 
-        {activeTab === 'special' && (
-          <SpecialStageStudio
+        {activeTab === 'special-editor' && (
+          <SpecialStageEditor
+            key={`special-ed-${resetEpoch}-${editorResetEpoch}`}
             specialStages={specialStages}
             activeStageNumber={activeSpecialStageNum}
-            specialStageType={specialStageType}
+            chaosEmeralds={chaosEmeralds}
+            superEmeralds={superEmeralds}
+            onSelectStageNumber={setActiveSpecialStageNum}
+            onUpdateSpecialStage={handleUpdateSpecialStage}
+            onResetSpecialStage={handleResetSpecialStage}
+            onTestPlayStage={handleTestPlaySpecialStage}
+          />
+        )}
+
+        {activeTab === 'special' && (
+          <SpecialStageStudio
+            key={`special-play-${resetEpoch}-${editorResetEpoch}`}
+            specialStages={specialStages}
+            activeStageNumber={activeSpecialStageNum}
             chaosEmeralds={
               specialStageFromCampaign ? campaignEmeralds : chaosEmeralds
             }
@@ -1148,12 +1584,32 @@ export default function App() {
             }
             activeCharacter={p1Character}
             noCheatsMode={specialStageFromCampaign}
+            returnLabel={
+              specialStageReturnTab === 'special-editor'
+                ? 'Return to Special Stage Editor'
+                : 'Return to Checkpoint'
+            }
             onSelectStageNumber={setActiveSpecialStageNum}
-            onChangeStageType={setSpecialStageType}
-            onUpdateSpecialStage={handleUpdateSpecialStage}
             onEarnEmerald={handleEarnEmerald}
             onToggleAllEmeralds={handleToggleAllEmeralds}
             onReturnToZone={handleReturnFromSpecialStage}
+            onOpenSpecialEditor={() => {
+              setSpecialStageFromCampaign(false);
+              setActiveTab('special-editor');
+            }}
+            isFullscreen={isGameFullscreen}
+            onEnterFullscreen={enterGameFullscreen}
+            onExitFullscreen={exitGameFullscreen}
+            targetFps={targetFps}
+            sfxEnabled={sfxEnabled}
+            gameSpeed={gameSpeed}
+            visualQuality={visualQuality}
+            crispPixels={crispPixels}
+            onChangeGameSpeed={handleChangeGameSpeed}
+            onOpenSettings={() => {
+              setConfirmResetAll(false);
+              setShowSettingsModal(true);
+            }}
           />
         )}
 
@@ -1203,6 +1659,372 @@ export default function App() {
           />
         )}
       </main>
+
+      {/* Game Options Modal */}
+      {showSettingsModal && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            setConfirmResetAll(false);
+            setShowSettingsModal(false);
+          }}
+        >
+          <div
+            className="bg-[#131B2E] border border-slate-700 rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <Settings className="w-4 h-4 text-blue-400" />
+                <h2 className="text-base font-bold text-white">Game Options</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmResetAll(false);
+                  setShowSettingsModal(false);
+                }}
+                className="p-1.5 text-slate-400 hover:text-white bg-slate-800 rounded-lg cursor-pointer"
+                aria-label="Close Options"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              {/* Visual Quality: Low, Normal, High, Fancy */}
+              <div className="bg-[#0B0F19] border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-white">Visual Quality</div>
+                    <div className="text-[11px] text-slate-400">
+                      {visualQuality === 'low'
+                        ? 'Low: Fast flat sky, simplified water, no background decorations'
+                        : visualQuality === 'normal'
+                        ? 'Normal: Classic layered scenery, water ripples & HUD styling'
+                        : visualQuality === 'high'
+                        ? 'High: Atmospheric horizon glow, water caustics & ground shadows'
+                        : 'Fancy: Sunbeams, high-speed motion trails, glow & subtle vignette'}
+                    </div>
+                  </div>
+                </div>
+                <div className="grid grid-cols-4 gap-1 bg-slate-900 p-1 rounded-lg border border-slate-700">
+                  {(['low', 'normal', 'high', 'fancy'] as VisualQuality[]).map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() => handleChangeVisualQuality(q)}
+                      className={`py-1.5 text-xs font-bold rounded-md capitalize transition-colors cursor-pointer ${
+                        visualQuality === q
+                          ? q === 'fancy'
+                            ? 'bg-purple-600 text-white'
+                            : q === 'high'
+                            ? 'bg-emerald-600 text-white'
+                            : q === 'normal'
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-slate-600 text-white'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Frame Rate Toggle: 30 FPS vs 60 FPS */}
+              <div className="bg-[#0B0F19] border border-slate-800 rounded-xl p-3.5 flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-bold text-white">Frame Rate Mode (Visual Only)</div>
+                  <div className="text-[11px] text-slate-400">
+                    30 FPS saves battery; 60 FPS adds smooth interpolated visuals at normal game speed
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-700 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleChangeTargetFps(30)}
+                    className={`px-2.5 py-1 text-xs font-bold rounded-md transition-colors cursor-pointer ${
+                      targetFps === 30
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    30 FPS
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleChangeTargetFps(60)}
+                    className={`px-2.5 py-1 text-xs font-bold rounded-md transition-colors cursor-pointer ${
+                      targetFps === 60
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    60 FPS
+                  </button>
+                </div>
+              </div>
+
+              {/* Game Speed Toggle: 1.0x Normal vs 1.2x Fast */}
+              <div className="bg-[#0B0F19] border border-slate-800 rounded-xl p-3.5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Zap className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <div>
+                    <div className="text-xs font-bold text-white">Game Speed</div>
+                    <div className="text-[11px] text-slate-400">
+                      Switch between classic 1.0x pace and crisp 1.2x fast gameplay
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-700 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleChangeGameSpeed(1)}
+                    className={`px-2.5 py-1 text-xs font-bold rounded-md transition-colors cursor-pointer ${
+                      gameSpeed === 1
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    1.0x
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleChangeGameSpeed(1.2)}
+                    className={`px-2.5 py-1 text-xs font-bold rounded-md transition-colors cursor-pointer ${
+                      gameSpeed === 1.2
+                        ? 'bg-cyan-500 text-slate-950'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    1.2x Fast
+                  </button>
+                </div>
+              </div>
+
+              {/* Camera Look-Ahead & Pixel Rendering */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="bg-[#0B0F19] border border-slate-800 rounded-xl p-3 flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-white">Camera Lead</div>
+                    <div className="text-[10px] text-slate-400">Look ahead at high speed</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleCameraLookAhead}
+                    className={`px-2.5 py-1 text-xs font-bold rounded-lg border transition-colors cursor-pointer shrink-0 ${
+                      cameraLookAhead
+                        ? 'bg-emerald-600/25 border-emerald-500 text-emerald-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {cameraLookAhead ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+
+                <div className="bg-[#0B0F19] border border-slate-800 rounded-xl p-3 flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-white">Pixel Style</div>
+                    <div className="text-[10px] text-slate-400">Smooth vs crisp edges</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleCrispPixels}
+                    className={`px-2.5 py-1 text-xs font-bold rounded-lg border transition-colors cursor-pointer shrink-0 ${
+                      crispPixels
+                        ? 'bg-sky-600/25 border-sky-500 text-sky-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {crispPixels ? 'Crisp' : 'Smooth'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Particles Toggle */}
+              <div className="bg-[#0B0F19] border border-slate-800 rounded-xl p-3.5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                  <div>
+                    <div className="text-xs font-bold text-white">Particles</div>
+                    <div className="text-[11px] text-slate-400">
+                      Toggle sparks, dust, splashes &amp; ambient background particles
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleToggleParticles}
+                  className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-colors cursor-pointer shrink-0 ${
+                    particlesEnabled
+                      ? 'bg-emerald-600/25 border-emerald-500 text-emerald-300'
+                      : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {particlesEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+
+              {/* Sound Effects Toggle & Volume */}
+              <div className="bg-[#0B0F19] border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    {sfxEnabled ? (
+                      <Volume2 className="w-4 h-4 text-blue-400 shrink-0" />
+                    ) : (
+                      <VolumeX className="w-4 h-4 text-rose-400 shrink-0" />
+                    )}
+                    <div>
+                      <div className="text-xs font-bold text-white">Sound Effects (SFX)</div>
+                      <div className="text-[11px] text-slate-400">
+                        Jump, ring, spindash, spring &amp; impact volume ({Math.round(sfxVolume * 100)}%)
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleSfx}
+                    className={`px-3 py-1.5 text-xs font-bold rounded-lg border transition-colors cursor-pointer shrink-0 ${
+                      sfxEnabled
+                        ? 'bg-emerald-600/25 border-emerald-500 text-emerald-300'
+                        : 'bg-rose-600/20 border-rose-500/50 text-rose-300'
+                    }`}
+                  >
+                    {sfxEnabled ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={sfxVolume}
+                  onChange={(e) => handleChangeSfxVolume(parseFloat(e.target.value))}
+                  aria-label="SFX Volume"
+                  className="w-full accent-blue-500 cursor-pointer"
+                />
+              </div>
+
+              {/* Undo All Editor Changes & Deleted Default Levels */}
+              <div className="bg-amber-950/20 border border-amber-500/35 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-amber-200">
+                      Undo All Editor Changes &amp; Deleted Default Levels
+                    </div>
+                    <div className="text-[11px] text-amber-300/75">
+                      Restores all default zones &amp; special stages and removes editor edits while keeping Emeralds, Lives &amp; Options
+                    </div>
+                  </div>
+                  {!confirmUndoEditorChanges && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmResetAll(false);
+                        setConfirmUndoEditorChanges(true);
+                      }}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-amber-600/25 hover:bg-amber-600 text-amber-200 hover:text-white border border-amber-500/50 rounded-lg transition-colors cursor-pointer shrink-0"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Undo Changes</span>
+                    </button>
+                  )}
+                </div>
+
+                {confirmUndoEditorChanges && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-amber-500/30">
+                    <span className="text-[11px] font-semibold text-amber-200">
+                      Undo all level &amp; special stage edits &amp; restore deleted default levels?
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmUndoEditorChanges(false)}
+                        className="px-3 py-1 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleUndoAllEditorChangesAndRestoreDefaultLevels}
+                        className="px-3 py-1 text-xs font-bold bg-amber-600 hover:bg-amber-500 text-white rounded-md cursor-pointer"
+                      >
+                        Restore Default Levels
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Reset All Progress & Changes */}
+              <div className="bg-rose-950/25 border border-rose-500/35 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-rose-200">
+                      Reset All Progress &amp; Changes
+                    </div>
+                    <div className="text-[11px] text-rose-300/75">
+                      Clears Emeralds, Lives, custom levels, special stages, tilesets, sounds &amp; options
+                    </div>
+                  </div>
+                  {!confirmResetAll && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmUndoEditorChanges(false);
+                        setConfirmResetAll(true);
+                      }}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-rose-600/25 hover:bg-rose-600 text-rose-200 hover:text-white border border-rose-500/50 rounded-lg transition-colors cursor-pointer shrink-0"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Reset All</span>
+                    </button>
+                  )}
+                </div>
+
+                {confirmResetAll && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-rose-500/30">
+                    <span className="text-[11px] font-semibold text-rose-200">
+                      Erase all saved progress and restore defaults?
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmResetAll(false)}
+                        className="px-3 py-1 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleResetAllProgressAndChanges}
+                        className="px-3 py-1 text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white rounded-md cursor-pointer"
+                      >
+                        Reset Everything Now
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmResetAll(false);
+                  setConfirmUndoEditorChanges(false);
+                  setShowSettingsModal(false);
+                }}
+                className="px-4 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

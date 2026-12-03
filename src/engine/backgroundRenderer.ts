@@ -3,6 +3,7 @@ import {
   BackgroundLayer,
   CustomBackgroundConfig,
   TilesetConfig,
+  VisualQuality,
 } from '../types/engine';
 
 const customBgImageCache = new Map<string, HTMLImageElement>();
@@ -397,8 +398,21 @@ export function renderBackgroundLayers(
   camCenterY: number,
   customBackground: CustomBackgroundConfig | undefined,
   tileset: TilesetConfig,
-  globalTick: number
+  globalTick: number,
+  particlesEnabled: boolean = true,
+  visualQuality: VisualQuality = 'normal'
 ) {
+  if (visualQuality === 'low') {
+    const flatColor =
+      customBackground?.skyMiddle ||
+      customBackground?.skyBottom ||
+      tileset.palette.skyBottom ||
+      tileset.palette.skyTop;
+    ctx.fillStyle = flatColor;
+    ctx.fillRect(0, 0, viewWidth, viewHeight);
+    return;
+  }
+
   if (customBackground) {
     const skyGrad = ctx.createLinearGradient(0, 0, 0, viewHeight);
     skyGrad.addColorStop(0, customBackground.skyTop || '#02040A');
@@ -407,13 +421,38 @@ export function renderBackgroundLayers(
     ctx.fillStyle = skyGrad;
     ctx.fillRect(0, 0, viewWidth, viewHeight);
 
+    if (visualQuality === 'high' || visualQuality === 'fancy') {
+      const horizGlow = ctx.createLinearGradient(0, viewHeight * 0.45, 0, viewHeight);
+      horizGlow.addColorStop(0, 'rgba(255, 255, 255, 0)');
+      horizGlow.addColorStop(1, visualQuality === 'fancy' ? 'rgba(56, 189, 248, 0.14)' : 'rgba(56, 189, 248, 0.07)');
+      ctx.fillStyle = horizGlow;
+      ctx.fillRect(0, viewHeight * 0.45, viewWidth, viewHeight * 0.55);
+    }
+
     const layers =
       customBackground.layers && customBackground.layers.length > 0
         ? customBackground.layers
         : buildDefaultLayersFromLegacy(customBackground);
 
     for (const layer of layers) {
+      if (!particlesEnabled && layer.type === 'particles') continue;
       drawTintedLayer(ctx, layer, viewWidth, viewHeight, camCenterX, camCenterY, globalTick);
+    }
+
+    if (visualQuality === 'fancy') {
+      ctx.save();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.045)';
+      for (let b = 0; b < 4; b++) {
+        const bx = ((viewWidth * (0.15 + b * 0.26) - camCenterX * 0.04) % (viewWidth + 240) + viewWidth + 240) % (viewWidth + 240) - 120;
+        ctx.beginPath();
+        ctx.moveTo(bx, 0);
+        ctx.lineTo(bx + 76, 0);
+        ctx.lineTo(bx + 170, viewHeight);
+        ctx.lineTo(bx + 35, viewHeight);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
     }
     return;
   }
@@ -543,5 +582,28 @@ export function renderBackgroundLayers(
       ctx.closePath();
       ctx.fill();
     }
+  }
+
+  if (visualQuality === 'high' || visualQuality === 'fancy') {
+    const atmo = ctx.createLinearGradient(0, viewHeight * 0.55, 0, viewHeight);
+    atmo.addColorStop(0, 'rgba(255,255,255,0)');
+    atmo.addColorStop(1, visualQuality === 'fancy' ? 'rgba(56, 189, 248, 0.14)' : 'rgba(56, 189, 248, 0.06)');
+    ctx.fillStyle = atmo;
+    ctx.fillRect(0, viewHeight * 0.55, viewWidth, viewHeight * 0.45);
+  }
+  if (visualQuality === 'fancy') {
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
+    for (let b = 0; b < 3; b++) {
+      const bx = ((viewWidth * (0.2 + b * 0.3) - camCenterX * 0.05) % (viewWidth + 240) + viewWidth + 240) % (viewWidth + 240) - 120;
+      ctx.beginPath();
+      ctx.moveTo(bx, 0);
+      ctx.lineTo(bx + 68, 0);
+      ctx.lineTo(bx + 150, viewHeight);
+      ctx.lineTo(bx + 30, viewHeight);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
   }
 }

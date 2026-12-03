@@ -3,6 +3,7 @@ import {
   GimmickObject,
   RuntimeGimmickState,
   TilesetConfig,
+  VisualQuality,
 } from '../types/engine';
 
 export function drawCurvedTerrainPieces(
@@ -199,7 +200,8 @@ export function drawGimmicks(
   globalTick: number,
   isEditor: boolean,
   selectedIds?: Set<string>,
-  renderLayer: 'behind_player' | 'front_water' = 'behind_player'
+  renderLayer: 'behind_player' | 'front_water' = 'behind_player',
+  visualQuality: VisualQuality = 'normal'
 ) {
   for (const raw of sourceGimmicks) {
     const isWater = raw.type === 'water_zone';
@@ -215,42 +217,175 @@ export function drawGimmicks(
       const hw = raw.width / 2;
       const hh = raw.height / 2;
       const topY = raw.y - hh;
+      const bottomY = raw.y + hh;
       const leftX = raw.x - hw;
       const tint = cfg.waterTint || '#0284C7';
+      const curVx = cfg.waterCurrentVx || 0;
 
-      // Translucent underwater tint body
-      const wGrad = ctx.createLinearGradient(0, topY, 0, raw.y + hh);
-      wGrad.addColorStop(0, 'rgba(56, 189, 248, 0.34)');
-      wGrad.addColorStop(1, 'rgba(3, 105, 161, 0.62)');
+      if (visualQuality === 'low') {
+        ctx.fillStyle = 'rgba(14, 165, 233, 0.40)';
+        ctx.fillRect(leftX, topY, raw.width, raw.height);
+        if (tint && tint !== '#0284C7') {
+          ctx.globalAlpha = 0.25;
+          ctx.fillStyle = tint;
+          ctx.fillRect(leftX, topY, raw.width, raw.height);
+          ctx.globalAlpha = 1;
+        }
+        ctx.fillStyle = '#E0F2FE';
+        ctx.fillRect(leftX, topY, raw.width, 2);
+
+        if (rt && rt.waterBubbles && rt.waterBubbles.length > 0) {
+          for (const b of rt.waterBubbles) {
+            if (b.respawnTimer > 0 || !b.big) continue;
+            ctx.strokeStyle = '#E0F2FE';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(b.x, b.y, b.radius, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+        continue;
+      }
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(leftX, topY - 6, raw.width, raw.height + 6);
+      ctx.clip();
+
+      // Rich layered underwater body gradient
+      const wGrad = ctx.createLinearGradient(0, topY, 0, bottomY);
+      wGrad.addColorStop(0, 'rgba(56, 189, 248, 0.30)');
+      wGrad.addColorStop(0.35, 'rgba(14, 165, 233, 0.42)');
+      wGrad.addColorStop(1, 'rgba(3, 105, 161, 0.68)');
       ctx.fillStyle = wGrad;
-      ctx.fillRect(leftX, topY, raw.width, raw.height);
+      ctx.beginPath();
+      for (let wx = 0; wx <= raw.width; wx += 8) {
+        const wy =
+          topY +
+          Math.sin((wx + globalTick * 2.4) * 0.065) * 2.2 +
+          Math.cos((wx - globalTick * 1.5) * 0.11) * 1.1;
+        if (wx === 0) ctx.moveTo(leftX + wx, wy);
+        else ctx.lineTo(leftX + wx, wy);
+      }
+      ctx.lineTo(leftX + raw.width, bottomY);
+      ctx.lineTo(leftX, bottomY);
+      ctx.closePath();
+      ctx.fill();
 
       if (tint && tint !== '#0284C7') {
-        ctx.globalAlpha = 0.25;
+        ctx.globalAlpha = 0.28;
         ctx.fillStyle = tint;
         ctx.fillRect(leftX, topY, raw.width, raw.height);
         ctx.globalAlpha = 1;
       }
 
-      // Animated sine-wave surface crest
-      ctx.strokeStyle = '#BAE6FD';
-      ctx.lineWidth = 2.5;
+      // Vertical underwater caustic light rays
+      if (raw.height >= 48) {
+        ctx.fillStyle =
+          visualQuality === 'fancy'
+            ? 'rgba(224, 242, 254, 0.14)'
+            : visualQuality === 'high'
+            ? 'rgba(224, 242, 254, 0.11)'
+            : 'rgba(224, 242, 254, 0.08)';
+        const rayStep = visualQuality === 'fancy' ? 56 : 72;
+        for (let rx = 18; rx < raw.width; rx += rayStep) {
+          const sway = Math.sin(globalTick * 0.035 + rx * 0.05) * 10;
+          ctx.beginPath();
+          ctx.moveTo(leftX + rx - 10, topY + 2);
+          ctx.lineTo(leftX + rx + 12, topY + 2);
+          ctx.lineTo(leftX + rx + 26 + sway, bottomY);
+          ctx.lineTo(leftX + rx - 18 + sway, bottomY);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+
+      // Animated current flow streaks & chevrons if current is active
+      if (Math.abs(curVx) > 0.1) {
+        const dir = curVx > 0 ? 1 : -1;
+        const speedPx = Math.max(1.2, Math.abs(curVx) * 1.5);
+        ctx.strokeStyle = 'rgba(186, 230, 253, 0.36)';
+        ctx.lineWidth = 1.6;
+        for (let row = 22; row < raw.height - 12; row += 34) {
+          const offset = ((globalTick * speedPx * dir + row * 19) % Math.max(64, raw.width) + Math.max(64, raw.width)) % Math.max(64, raw.width);
+          const sx = leftX + offset;
+          ctx.beginPath();
+          ctx.moveTo(sx, topY + row);
+          ctx.lineTo(sx + dir * 24, topY + row);
+          ctx.stroke();
+        }
+        ctx.fillStyle = 'rgba(224, 242, 254, 0.55)';
+        ctx.font = 'bold 12px monospace';
+        const arrow = dir > 0 ? '>>>' : '<<<';
+        ctx.fillText(arrow, raw.x - 14, raw.y);
+      }
+
+      // Ambient rising micro-bubbles
+      const ambCount = Math.min(12, Math.max(2, Math.floor(raw.width / 80)));
+      ctx.strokeStyle = 'rgba(224, 242, 254, 0.45)';
+      ctx.lineWidth = 1;
+      for (let i = 0; i < ambCount; i++) {
+        const bx = leftX + ((i * 73 + 24) % Math.max(24, raw.width - 16)) + Math.sin(globalTick * 0.08 + i) * 3;
+        const travel = Math.max(24, raw.height - 8);
+        const by = bottomY - 4 - ((globalTick * 0.9 + i * 29) % travel);
+        ctx.beginPath();
+        ctx.arc(bx, by, 2 + (i % 2), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Breathable Sonic-style Air Bubbles (with gleaming specular shine!)
+      if (rt && rt.waterBubbles && rt.waterBubbles.length > 0) {
+        for (const b of rt.waterBubbles) {
+          if (b.respawnTimer > 0) continue;
+          const r = b.big ? b.radius + Math.sin(globalTick * 0.18 + b.phase) * 1.1 : b.radius;
+          ctx.fillStyle = b.big ? 'rgba(125, 211, 252, 0.34)' : 'rgba(186, 230, 253, 0.25)';
+          ctx.strokeStyle = b.big ? '#E0F2FE' : 'rgba(224, 242, 254, 0.72)';
+          ctx.lineWidth = b.big ? 1.8 : 1.1;
+          ctx.beginPath();
+          ctx.arc(b.x, b.y, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          if (b.big) {
+            // Specular highlight dot
+            ctx.fillStyle = '#FFFFFF';
+            ctx.beginPath();
+            ctx.arc(b.x - r * 0.35, b.y - r * 0.35, Math.max(1.8, r * 0.22), 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+
+      // Shimmering double surface wave crest
+      ctx.strokeStyle = 'rgba(224, 242, 254, 0.42)';
+      ctx.lineWidth = 4;
       ctx.beginPath();
       for (let wx = 0; wx <= raw.width; wx += 8) {
-        const wy = topY + Math.sin((wx + globalTick * 2.5) * 0.08) * 2.5;
+        const wy =
+          topY +
+          1.5 +
+          Math.sin((wx + globalTick * 2.4) * 0.065) * 2.2 +
+          Math.cos((wx - globalTick * 1.5) * 0.11) * 1.1;
         if (wx === 0) ctx.moveTo(leftX + wx, wy);
         else ctx.lineTo(leftX + wx, wy);
       }
       ctx.stroke();
 
-      // Current directional chevrons if current is configured
-      const curVx = cfg.waterCurrentVx || 0;
-      if (Math.abs(curVx) > 0.1) {
-        ctx.fillStyle = 'rgba(224, 242, 254, 0.45)';
-        ctx.font = 'bold 12px monospace';
-        const arrow = curVx > 0 ? '>>>' : '<<<';
-        ctx.fillText(arrow, raw.x - 14, raw.y);
+      ctx.strokeStyle = '#E0F2FE';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      for (let wx = 0; wx <= raw.width; wx += 8) {
+        const wy =
+          topY +
+          Math.sin((wx + globalTick * 2.4) * 0.065) * 2.2 +
+          Math.cos((wx - globalTick * 1.5) * 0.11) * 1.1;
+        if (wx === 0) ctx.moveTo(leftX + wx, wy);
+        else ctx.lineTo(leftX + wx, wy);
       }
+      ctx.stroke();
+
+      ctx.restore();
     } else if (raw.type === 'collapsing_ledge') {
       const segCount = rt ? rt.collapsedSegments.length : Math.max(3, cfg.segments ?? 6);
       const segW = raw.width / segCount;

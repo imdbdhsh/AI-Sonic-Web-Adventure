@@ -10,8 +10,10 @@ import {
   PlayerEntity,
   RuntimeGimmickState,
   ScatteredRing,
+  SuperFlicky,
   TilesetConfig,
   TileType,
+  VisualQuality,
 } from '../types/engine';
 import { renderBackgroundLayers } from './backgroundRenderer';
 import {
@@ -274,7 +276,9 @@ export function renderViewport(
   hazards: ActiveHazard[] = [],
   isEditor: boolean = false,
   runtimeGimmicks?: RuntimeGimmickState[],
-  selectedObjectIds?: Set<string>
+  selectedObjectIds?: Set<string>,
+  particlesEnabled: boolean = true,
+  visualQuality: VisualQuality = 'normal'
 ) {
   ctx.save();
   ctx.clearRect(0, 0, viewWidth, viewHeight);
@@ -288,7 +292,9 @@ export function renderViewport(
     camCenterY,
     level.customBackground,
     tileset,
-    globalTick
+    globalTick,
+    particlesEnabled,
+    visualQuality
   );
 
   const camLeft = Math.floor(camCenterX - viewWidth / 2);
@@ -308,15 +314,17 @@ export function renderViewport(
   const uploadedSheet = getUploadedSheetImage(tileset.uploadedSheetDataUrl);
 
   // 2. Render Background Decorative Scenery
-  for (let r = startRow; r <= endRow; r++) {
-    const row = workingGrid[r];
-    if (!row) continue;
-    const prevRow = workingGrid[r - 1];
-    const rowEndCol = Math.min(row.length - 1, endCol);
-    for (let c = startCol; c <= rowEndCol; c++) {
-      if (row[c] === TileType.GROUND_TOP && c % 9 === 3 && r > 3) {
-        if (prevRow && prevRow[c] === TileType.EMPTY) {
-          drawZoneDecoration(ctx, c * TILE_SIZE + 16, r * TILE_SIZE, tileset, globalTick);
+  if (visualQuality !== 'low') {
+    for (let r = startRow; r <= endRow; r++) {
+      const row = workingGrid[r];
+      if (!row) continue;
+      const prevRow = workingGrid[r - 1];
+      const rowEndCol = Math.min(row.length - 1, endCol);
+      for (let c = startCol; c <= rowEndCol; c++) {
+        if (row[c] === TileType.GROUND_TOP && c % 9 === 3 && r > 3) {
+          if (prevRow && prevRow[c] === TileType.EMPTY) {
+            drawZoneDecoration(ctx, c * TILE_SIZE + 16, r * TILE_SIZE, tileset, globalTick);
+          }
         }
       }
     }
@@ -424,7 +432,7 @@ export function renderViewport(
   // 3C. Solid/Mechanical Classic Sonic Gimmicks (Behind Player)
   const gimmickList = runtimeGimmicks || level.gimmicks;
   if (gimmickList && gimmickList.length > 0) {
-    drawGimmicks(ctx, gimmickList, globalTick, isEditor, selectedObjectIds, 'behind_player');
+    drawGimmicks(ctx, gimmickList, globalTick, isEditor, selectedObjectIds, 'behind_player', visualQuality);
   }
 
   if (showEditorGrid) {
@@ -641,17 +649,23 @@ export function renderViewport(
         ctx.restore();
       }
     }
-    drawPlayerSprite(ctx, pl, globalTick);
+    drawPlayerSprite(ctx, pl, globalTick, visualQuality);
+    if (pl.character === 'tails' && pl.isHyper && pl.superFlickies && pl.superFlickies.length > 0) {
+      for (const fl of pl.superFlickies) {
+        drawSuperFlicky(ctx, fl, globalTick);
+      }
+    }
   }
 
   // 6B. Translucent Water Zones rendered over Players/Entities for authentic underwater tinting!
   const waterList = runtimeGimmicks || level.gimmicks;
   if (waterList && waterList.length > 0) {
-    drawGimmicks(ctx, waterList, globalTick, isEditor, selectedObjectIds, 'front_water');
+    drawGimmicks(ctx, waterList, globalTick, isEditor, selectedObjectIds, 'front_water', visualQuality);
   }
 
   // 7. Render Particles & Score Popups
   for (const p of particles) {
+    if (!particlesEnabled && p.type !== 'score_popup') continue;
     const alpha = Math.max(0, p.life / p.maxLife);
     ctx.save();
     ctx.globalAlpha = alpha;
@@ -675,6 +689,24 @@ export function renderViewport(
   }
 
   ctx.restore();
+
+  // 7B. Fancy Atmospheric Edge Vignette & Ambient Glow
+  if (visualQuality === 'fancy' && !isEditor) {
+    ctx.save();
+    const vig = ctx.createRadialGradient(
+      viewWidth * 0.5,
+      viewHeight * 0.5,
+      Math.min(viewWidth, viewHeight) * 0.36,
+      viewWidth * 0.5,
+      viewHeight * 0.5,
+      Math.max(viewWidth, viewHeight) * 0.72
+    );
+    vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    vig.addColorStop(1, 'rgba(2, 6, 23, 0.28)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, viewWidth, viewHeight);
+    ctx.restore();
+  }
 
   // 8. Post-Death Egg Robot Defeat Cutscene Overlay (Screen-Space Cinematic Bars & Banner)
   const inCutsceneRun = players.some(
@@ -3567,32 +3599,125 @@ function drawBadnik(ctx: CanvasRenderingContext2D, b: ActiveBadnik, tick: number
   ctx.restore();
 }
 
-function drawPlayerSprite(ctx: CanvasRenderingContext2D, p: PlayerEntity, tick: number) {
+function drawSuperFlicky(ctx: CanvasRenderingContext2D, f: SuperFlicky, tick: number) {
+  const hyperColors = ['#F87171', '#FB923C', '#FACC15', '#4ADE80', '#22D3EE', '#60A5FA', '#C084FC'];
+  const auraCol = hyperColors[Math.floor(tick / 2 + f.id) % hyperColors.length];
+  const flapY = Math.sin(f.wingPhase) * 4.5;
+
+  ctx.save();
+  ctx.translate(f.x, f.y);
+  ctx.scale(f.facing, 1);
+
+  // Subtle Hyper glow halo
+  ctx.strokeStyle = auraCol;
+  ctx.lineWidth = 1.6;
+  ctx.globalAlpha = 0.65;
+  ctx.beginPath();
+  ctx.arc(0, 0, 9.5, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Tail feather
+  ctx.fillStyle = '#F59E0B';
+  ctx.beginPath();
+  ctx.moveTo(-5, 1);
+  ctx.lineTo(-10, -2);
+  ctx.lineTo(-8, 3);
+  ctx.closePath();
+  ctx.fill();
+
+  // Golden Super Flicky body & head
+  ctx.fillStyle = '#FACC15';
+  ctx.beginPath();
+  ctx.ellipse(0, 1, 6, 4.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(3.5, -2.5, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Head crest feather
+  ctx.fillStyle = '#FEF08A';
+  ctx.beginPath();
+  ctx.moveTo(2, -6);
+  ctx.lineTo(-1, -9);
+  ctx.lineTo(4, -6);
+  ctx.closePath();
+  ctx.fill();
+
+  // White belly & flapping wing
+  ctx.fillStyle = '#FFFFFF';
+  ctx.beginPath();
+  ctx.ellipse(0.5, 2.5, 4, 2.2, 0, 0, Math.PI);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(-1, -1 + flapY * 0.45, 4.5, Math.max(1.8, 3 - Math.abs(flapY) * 0.2), -0.3, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Orange beak & bright eye
+  ctx.fillStyle = '#F97316';
+  ctx.beginPath();
+  ctx.moveTo(6.5, -3);
+  ctx.lineTo(10.5, -1.8);
+  ctx.lineTo(6.5, -0.5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#090D16';
+  ctx.fillRect(4.5, -4, 1.8, 2);
+
+  ctx.restore();
+}
+
+function drawPlayerSprite(
+  ctx: CanvasRenderingContext2D,
+  p: PlayerEntity,
+  tick: number,
+  visualQuality: VisualQuality = 'normal'
+) {
   if (p.hurtTimer > 0 && Math.floor(p.hurtTimer / 3) % 2 === 0) return;
 
   const spec = CHARACTER_SPECS[p.character];
-  const hyperColors = ['#60A5FA', '#4ADE80', '#FDE047', '#C084FC', '#F8FAFC', '#22D3EE', '#F87171'];
+  const hyperColors = ['#F87171', '#FB923C', '#FACC15', '#4ADE80', '#22D3EE', '#60A5FA', '#C084FC'];
+  const tickInt = Math.floor(tick);
+  const superYellow = tickInt % 8 < 4 ? '#FACC15' : '#FEF08A';
+  const superGoldTrim = tickInt % 8 < 4 ? '#CA8A04' : '#EAB308';
   const bodyColor = p.isHyper
     ? hyperColors[Math.floor(tick / 2) % hyperColors.length]
     : p.isSuper
-    ? tick % 8 < 4
-      ? spec.superColor
-      : '#FEF9C3'
+    ? superYellow
     : spec.primaryColor;
 
   ctx.save();
   ctx.translate(p.x, p.y);
 
-  // Hyper Form After-Image Ghost Trail when moving
-  if (p.isHyper && (Math.abs(p.vx) > 1.5 || Math.abs(p.vy) > 1.5)) {
+  // High / Fancy Ground Drop Shadow
+  if ((visualQuality === 'high' || visualQuality === 'fancy') && p.onGround) {
     ctx.save();
-    ctx.globalAlpha = 0.35;
-    ctx.fillStyle = hyperColors[(Math.floor(tick / 2) + 3) % hyperColors.length];
+    ctx.rotate(p.groundAngle || 0);
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.34)';
+    ctx.beginPath();
+    ctx.ellipse(0, 15, 11, 3.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Hyper Form After-Image Ghost Trail (or Fancy Speed After-Images at high speed!)
+  const speedMag = Math.hypot(p.vx, p.vy);
+  if (
+    (p.isHyper && (Math.abs(p.vx) > 1.5 || Math.abs(p.vy) > 1.5)) ||
+    (visualQuality === 'fancy' && speedMag >= 7.8)
+  ) {
+    ctx.save();
+    ctx.globalAlpha = p.isHyper ? 0.35 : 0.24;
+    ctx.fillStyle = p.isHyper
+      ? hyperColors[(Math.floor(tick / 2) + 3) % hyperColors.length]
+      : bodyColor;
     ctx.beginPath();
     ctx.arc(-p.vx * 1.6, -p.vy * 1.2, 13, 0, Math.PI * 2);
     ctx.fill();
-    ctx.globalAlpha = 0.2;
-    ctx.fillStyle = hyperColors[(Math.floor(tick / 2) + 5) % hyperColors.length];
+    ctx.globalAlpha = p.isHyper ? 0.2 : 0.13;
+    ctx.fillStyle = p.isHyper
+      ? hyperColors[(Math.floor(tick / 2) + 5) % hyperColors.length]
+      : spec.secondaryColor;
     ctx.beginPath();
     ctx.arc(-p.vx * 3.2, -p.vy * 2.4, 11, 0, Math.PI * 2);
     ctx.fill();
@@ -3608,7 +3733,7 @@ function drawPlayerSprite(ctx: CanvasRenderingContext2D, p: PlayerEntity, tick: 
     ctx.save();
     ctx.strokeStyle = p.isHyper
       ? hyperColors[(Math.floor(tick / 2) + 2) % hyperColors.length]
-      : tick % 6 < 3
+      : tickInt % 6 < 3
       ? '#FACC15'
       : '#FFFFFF';
     ctx.fillStyle = p.isHyper ? 'rgba(56, 189, 248, 0.25)' : 'rgba(250, 204, 21, 0.22)';
@@ -3617,21 +3742,6 @@ function drawPlayerSprite(ctx: CanvasRenderingContext2D, p: PlayerEntity, tick: 
     ctx.arc(0, 0, 21 + Math.sin(tick * 0.5) * 2.5, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
-
-    // Super Tails' 4 Orbiting Golden Flicky Birds!
-    if (p.character === 'tails') {
-      for (let f = 0; f < 4; f++) {
-        const ang = tick * 0.1 + (f * Math.PI) / 2;
-        const fx = Math.cos(ang) * 28;
-        const fy = Math.sin(ang) * 18 - 8;
-        ctx.fillStyle = '#FACC15';
-        ctx.beginPath();
-        ctx.arc(fx, fy, 4, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(fx - 2, fy - 4, 4, 2);
-      }
-    }
     ctx.restore();
   } else if (p.invincibleTimer > 0) {
     ctx.save();
@@ -3642,6 +3752,18 @@ function drawPlayerSprite(ctx: CanvasRenderingContext2D, p: PlayerEntity, tick: 
     ctx.stroke();
     ctx.restore();
   } else if (p.shield !== 'none') {
+    if ((p.flameDashTimer ?? 0) > 0 && p.shield === 'flame') {
+      ctx.save();
+      ctx.fillStyle = 'rgba(249, 115, 22, 0.42)';
+      ctx.beginPath();
+      ctx.ellipse(-p.facing * 12, 0, 26, 15, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.55)';
+      ctx.beginPath();
+      ctx.ellipse(-p.facing * 5, 0, 17, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
     ctx.save();
     ctx.strokeStyle =
       p.shield === 'flame'
@@ -3698,8 +3820,12 @@ function drawPlayerSprite(ctx: CanvasRenderingContext2D, p: PlayerEntity, tick: 
     ctx.fill();
 
     if (p.character === 'mighty') {
-      // Mighty's armored crimson shell bands when curled!
-      ctx.strokeStyle = '#1E293B';
+      // Mighty's armored shell bands when curled (Yellow in Super, Rainbow in Hyper!)
+      ctx.strokeStyle = p.isHyper
+        ? '#FFFFFF'
+        : p.isSuper
+        ? superGoldTrim
+        : '#1E293B';
       ctx.lineWidth = 3;
       ctx.beginPath();
       ctx.arc(0, 0, 11, -0.8, 0.8);
@@ -3722,7 +3848,7 @@ function drawPlayerSprite(ctx: CanvasRenderingContext2D, p: PlayerEntity, tick: 
     ctx.restore();
 
     if (p.character === 'tails') {
-      ctx.fillStyle = p.isSuper ? '#FDE047' : '#F59E0B';
+      ctx.fillStyle = p.isSuper ? bodyColor : '#F59E0B';
       const wave = Math.sin(tick * 0.4) * 4;
       ctx.beginPath();
       ctx.ellipse(-15, 2 + wave, 8, 4, -0.2, 0, Math.PI * 2);
@@ -3734,16 +3860,17 @@ function drawPlayerSprite(ctx: CanvasRenderingContext2D, p: PlayerEntity, tick: 
     const crouchY = p.state === 'crouch' ? 5 : 0;
 
     if (p.character === 'tails') {
+      const tailFurColor = p.isSuper ? bodyColor : '#F59E0B';
       if (p.state === 'fly' || p.state === 'fly_tired') {
         const rotorW = Math.sin(tick * (p.state === 'fly_tired' ? 0.3 : 0.8)) * 18;
-        ctx.fillStyle = p.isSuper ? '#FDE047' : '#F59E0B';
+        ctx.fillStyle = tailFurColor;
         ctx.fillRect(-Math.abs(rotorW), -18, Math.abs(rotorW) * 2, 4);
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(-16, -18, 5, 4);
         ctx.fillRect(11, -18, 5, 4);
       } else {
         const wag = Math.sin(tick * 0.3) * 3;
-        ctx.fillStyle = p.isSuper ? '#FDE047' : '#F59E0B';
+        ctx.fillStyle = tailFurColor;
         ctx.beginPath();
         ctx.ellipse(-12, 2 + wag, 9, 4, 0.2, 0, Math.PI * 2);
         ctx.ellipse(-12, 7 - wag, 9, 4, -0.2, 0, Math.PI * 2);
@@ -3780,16 +3907,17 @@ function drawPlayerSprite(ctx: CanvasRenderingContext2D, p: PlayerEntity, tick: 
       ctx.fillRect(-6, -16 + crouchY, 3, 4);
       ctx.fillStyle = bodyColor;
     } else if (p.character === 'mighty') {
-      // Mighty the Armadillo: Signature Crimson Armored Shell on Back & Rounded Ears!
-      ctx.fillStyle = p.isSuper ? spec.superColor : '#DC2626';
+      // Mighty the Armadillo: Signature Armored Shell on Back & Rounded Ears (Yellow in Super, Rainbow in Hyper!)
+      const mightyShellColor = p.isSuper ? bodyColor : '#DC2626';
+      ctx.fillStyle = mightyShellColor;
       ctx.beginPath();
       ctx.arc(-5, 0 + crouchY, 12, Math.PI * 0.55, Math.PI * 1.55);
       ctx.fill();
-      ctx.strokeStyle = '#991B1B';
+      ctx.strokeStyle = p.isHyper ? '#FFFFFF' : p.isSuper ? superGoldTrim : '#991B1B';
       ctx.lineWidth = 2;
       ctx.stroke();
       // Rounded Armadillo Ear
-      ctx.fillStyle = '#DC2626';
+      ctx.fillStyle = mightyShellColor;
       ctx.beginPath();
       ctx.arc(-3, -13 + crouchY, 4, 0, Math.PI * 2);
       ctx.fill();
@@ -3803,14 +3931,18 @@ function drawPlayerSprite(ctx: CanvasRenderingContext2D, p: PlayerEntity, tick: 
       ctx.fill();
       if (p.state === 'ray_glide') {
         // Outstretched Flying Squirrel Cape Membrane!
-        ctx.fillStyle = '#FEF08A';
+        ctx.fillStyle = p.isHyper
+          ? hyperColors[(Math.floor(tick / 2) + 1) % hyperColors.length]
+          : p.isSuper
+          ? superYellow
+          : '#FEF08A';
         ctx.beginPath();
         ctx.moveTo(-12, -2);
         ctx.lineTo(8, 2);
         ctx.lineTo(-4, 11);
         ctx.closePath();
         ctx.fill();
-        ctx.strokeStyle = '#F59E0B';
+        ctx.strokeStyle = p.isHyper ? '#FFFFFF' : p.isSuper ? superGoldTrim : '#F59E0B';
         ctx.lineWidth = 1.5;
         ctx.stroke();
       }
